@@ -1,5 +1,9 @@
 # KORA Reach: ChatGPT-first MCP Mac agent
 
+**Connecting from ChatGPT Work today?** In a checkout that includes the Work installer, run `npm run setup:work` on the device. Follow its remote custom MCP link and compare the node ID in Work. [Current Work setup](LINUX_SETUP.md#connect-web-chat)
+
+The steps below document the v0.2.0 Mac preview.
+
 Status: included in the **v0.2.0 source release as an experimental Mac-control preview**. The CLI remains independently usable; this is not a certified production desktop agent.
 
 ## What it is
