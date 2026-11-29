@@ -32,7 +32,7 @@ export function parseLinuxDoctorArgs(args, homeDirectory = os.homedir()) {
   return { stateDirectory: path.resolve(stateDirectory), help: false };
 }
 
-async function privateText(filename, maximum) {
+export async function privateText(filename, maximum) {
   const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await file.stat();
@@ -95,7 +95,15 @@ function safeBuildIdentity(value) {
   return result;
 }
 
-export async function doctorLinux(args = [], context = {}) {
+export function doctorLinux(args = [], context = {}) {
+  return inspectInstalledNode(args, context, "server", "linux");
+}
+
+export function doctorMacWork(stateDirectory, context = {}) {
+  return inspectInstalledNode(["--state-dir", stateDirectory], context, "from_settings", "darwin");
+}
+
+async function inspectInstalledNode(args, context, profile, platform) {
   const options = parseLinuxDoctorArgs(args, context.homeDirectory);
   if (options.help) return { usage: USAGE };
   // Test timeout override is not exposed as a CLI option.
@@ -127,7 +135,8 @@ export async function doctorLinux(args = [], context = {}) {
     settings = JSON.parse(await privateText(path.join(options.stateDirectory, "settings.json"), 65536));
     policy = JSON.parse(await privateText(path.join(options.stateDirectory, "policy.json"), 65536));
     token = (await privateText(path.join(options.stateDirectory, "mcp-token"), 4096)).trim();
-    if (settings.version !== 1 || settings.capabilityProfile !== "server" ||
+    if (profile === "from_settings" && ["desktop", "server"].includes(settings.capabilityProfile)) profile = settings.capabilityProfile;
+    if (settings.version !== 1 || settings.capabilityProfile !== profile ||
         typeof settings.state !== "string" || path.resolve(settings.state) !== options.stateDirectory ||
         !Number.isInteger(settings.port) || settings.port < 1025 || settings.port > 65535 ||
         typeof settings.workspace !== "string" || !path.isAbsolute(settings.workspace) ||
@@ -168,6 +177,7 @@ export async function doctorLinux(args = [], context = {}) {
       return failed("The configured loopback endpoint did not return KORA Reach health.");
     }
     report.health = "pass";
+    report.oauthListenerVerified = health.data.oauthEnabled === true && health.data.consoleEnabled === false;
 
     const anonymous = await call("tools/list", {}, false);
     report.unauthenticatedRequestRejected = [401, 403].includes(anonymous.status) ? "pass" : "fail";
@@ -183,8 +193,13 @@ export async function doctorLinux(args = [], context = {}) {
     }
     report.authenticatedTools = "pass";
     const names = new Set(tools.map(tool => tool?.name).filter(name => typeof name === "string"));
-    report.requiredTools.available = REQUIRED_TOOLS.filter(name => names.has(name));
-    report.requiredTools.missing = REQUIRED_TOOLS.filter(name => !names.has(name));
+    const expectedExecution = policy.mode === "full" || policy.allowExecution === true;
+    report.hostExecutionToolsExposed = ["exec_command", "run_script", "write_stdin", "kora_local_task", "reach_job_start"].some(name => names.has(name));
+    const requiresJobs = profile === "server" || health.data.consoleEnabled === true;
+    const required = REQUIRED_TOOLS.filter(name => (requiresJobs || !name.startsWith("reach_job_")) &&
+      (expectedExecution || !["exec_command", "reach_job_start"].includes(name)));
+    report.requiredTools.available = required.filter(name => names.has(name));
+    report.requiredTools.missing = required.filter(name => !names.has(name));
     report.desktopToolsExposed = [...names].some(name => /^(browser_|computer_|control_|live_screen|background_)/.test(name));
     if (!names.has("reach_preflight")) return failed("The running node does not expose reach_preflight.");
 
@@ -203,14 +218,13 @@ export async function doctorLinux(args = [], context = {}) {
       ? data.authentication.mode : "unknown";
     const identity = safeBuildIdentity(data.runtime?.buildIdentity);
     report.runtime = {
-      capabilityProfile: data.runtime?.capabilityProfile === "server" ? "server" : "unexpected",
-      platform: data.runtime?.platform === "linux" ? "linux" : "unexpected",
+      capabilityProfile: data.runtime?.capabilityProfile === profile ? profile : "unexpected",
+      platform: data.runtime?.platform === platform ? platform : "unexpected",
       nodePackageVersion: /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.-]+)?$/.test(data.runtime?.nodePackageVersion ?? "")
         ? data.runtime.nodePackageVersion : "unavailable",
       buildIdentity: identity,
       runtimeParity: "not_verified",
     };
-    const expectedExecution = policy.mode === "full" || policy.allowExecution === true;
     report.effectiveAccess = {
       mode: ["restricted", "full"].includes(data.effectiveAccess?.mode) ? data.effectiveAccess.mode : "unknown",
       shellExecution: ["allowed_by_reach_policy", "disabled_by_reach_policy"].includes(data.effectiveAccess?.shellExecution)
@@ -226,11 +240,11 @@ export async function doctorLinux(args = [], context = {}) {
     if (identity.status === "packaged_candidate" || identity.status === "packaged_preview") {
       report.warnings.push("Packaged identity is unsigned provenance, not proof of deployment parity or passed tests.");
     }
-    if (report.runtime.capabilityProfile !== "server" || report.runtime.platform !== "linux" ||
+    if (report.runtime.capabilityProfile !== profile || report.runtime.platform !== platform ||
         identity.status === "invalid" || report.authenticationMode === "unknown" ||
         data.authentication?.requestAdmitted !== true || !report.effectiveAccess.modeAndExecutionMatch ||
-        report.requiredTools.missing.length || report.desktopToolsExposed) {
-      return failed("The running node does not match the expected Linux server profile, access policy or required tools.");
+        report.requiredTools.missing.length || (profile === "server" && report.desktopToolsExposed)) {
+      return failed("The running node does not match the expected device profile, access policy or required tools.");
     }
     if (report.chatgptWork) {
       const web = report.chatgptWork;

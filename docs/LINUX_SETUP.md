@@ -85,6 +85,18 @@ The user-facing flow stays:
 
 **Your conversation → authenticated MCP → KORA Reach on Linux → results in the same conversation.**
 
+For a new file-only device, this command prepares the remote OAuth connection and a dedicated public Tailscale Funnel. It requires Tailscale sign-in and permission to use Funnel in your tailnet. On Ubuntu it can prepare the Tailscale package. On macOS install and sign in to Tailscale first. The Work wrapper checks the local device identity, authentication, console and file-only policy before publishing. It preserves an existing Serve route. If this device already hosts another service, use a dedicated HTTPS endpoint.
+
+~~~sh
+node scripts/setup-work.mjs --public-funnel
+~~~
+
+For an existing dedicated HTTPS endpoint, use the command below on Mac or Linux. After the first setup, running the same entry point with no arguments rechecks the saved endpoint. Tagged packages predating this change use their original installer.
+
+~~~sh
+node scripts/setup-work.mjs --chatgpt-url https://reach.example.com/mcp
+~~~
+
 For a fresh Ubuntu installation, point your approved HTTPS tunnel at `127.0.0.1:3208` on this device. Use its dedicated hostname in this command. The example includes Tailscale as a private recovery connection.
 
 ~~~sh
@@ -122,6 +134,7 @@ Examples to request through a connected conversation:
 | Tool | Purpose |
 | --- | --- |
 | `stage_new_file` | Save newly generated content in the configured, writable workspace when the requested destination is unavailable. Returns the real path and a content hash. Final delivery remains pending. |
+| `deliver_staged_file` | Deliver the staged result after access is granted. Reach checks the receipt and reads the final file back. Repeated requests preserve existing content. |
 | `reach_job_start` | Start one approved command with a detached runner. |
 | `reach_job_list` | List saved jobs after reconnect. |
 | `reach_job_status` | Read the latest background-reconciled state and output. |

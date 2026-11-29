@@ -2,12 +2,15 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { reachCapabilityProfile, type AppConfig } from "./config.js";
 import type { McpServices } from "./mcp-server.js";
-import { successResult } from "./tool-result.js";
+import { runAuditedTool, successResult } from "./tool-result.js";
 import { WorkspacePolicy } from "./workspace-policy.js";
 import { readReachBuildIdentity } from "./reach-build-identity.js";
 import { REACH_HTTP_CONTRACT_VERSION, REACH_NODE_PACKAGE_VERSION } from "./runtime-versions.js";
 import { boundedReadOnlyProbe } from "./read-only-probe.js";
 import { inspectReachInstalledServices } from "./reach-installed-service-preflight.js";
+
+import type { VerifiedRequestAuth } from "./auth.js";
+import { taskAccessSchema, inspectTaskAccess, probeWorkspaceWrite } from "./task-access.js";
 
 const macPermissions = z.object({
   platform: z.enum(["darwin", "linux", "win32"]),
@@ -19,20 +22,20 @@ const macPermissions = z.object({
 // A read-only MCP entry point. Listener health does not prove access to every
 // file, logged-in browser session, or an unlocked macOS GUI. Never launch apps,
 // perform effects, read credentials, or change the active access policy here.
-export function registerReachPreflight(server: McpServer, config: AppConfig, services: McpServices): void {
+export function registerReachPreflight(server: McpServer, config: AppConfig, services: McpServices, requestAuth?: VerifiedRequestAuth): void {
   const profile = reachCapabilityProfile(config);
   const policy = services.fileService.policy ?? new WorkspacePolicy(config);
   server.registerTool("reach_preflight", {
     title: "KORA Reach capability and access preflight",
-    description: "Inspect the connected computer or server before reporting an access blocker. This read-only tool checks effective file/shell policy and configured capabilities. On desktop profiles, use this read-only tool to inspect effective file/shell policy, Chrome connection, and optional macOS permission grants. It never starts apps or checks access to a particular path. Chrome disconnected or GUI unprobed is not proof that Reach is unavailable.",
-    inputSchema: { includeOsPermissions: z.boolean().default(false), includeInstalledServices: z.boolean().default(false) },
+    description: "Inspect the connected computer or server before reporting an access blocker. This read-only tool checks effective file/shell policy and configured capabilities. On desktop profiles, use this read-only tool to inspect effective file/shell policy, Chrome connection, and optional macOS permission grants. Supply taskAccess to probe one requested path and operation. It can read one byte or one directory entry and never returns contents or writes a file. Chrome disconnected or GUI unprobed is not proof that Reach is unavailable.",
+    inputSchema: { includeOsPermissions: z.boolean().default(false), includeInstalledServices: z.boolean().default(false), taskAccess: taskAccessSchema.optional() },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async ({ includeOsPermissions, includeInstalledServices }) => {
+  }, async ({ includeOsPermissions, includeInstalledServices, taskAccess }) => {
     const observedAt = new Date().toISOString();
     const buildIdentity = await readReachBuildIdentity();
     // Independent read-only probes run concurrently under one bounded deadline.
     // A stalled browser/CDP or native permission adapter cannot trap preflight.
-    const [managed, attached, rawPermissions] = await Promise.all([
+    const [managed, attached, rawPermissions, requestedAccess] = await Promise.all([
       services.browser ? boundedReadOnlyProbe(() => services.browser!.status()) : Promise.resolve(undefined),
       services.existingChrome
         ? boundedReadOnlyProbe(() => services.existingChrome!.status())
@@ -40,6 +43,7 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
       includeOsPermissions && services.computer
         ? boundedReadOnlyProbe(() => services.computer!.status())
         : Promise.resolve(undefined),
+      taskAccess ? boundedReadOnlyProbe(() => inspectTaskAccess(services.fileService, taskAccess), 3_000) : Promise.resolve(undefined),
     ]);
     // This opt-in read-only probe extracts only allowlisted launchd keys and
     // never treats observed idleness as permission to activate a new version.
@@ -75,11 +79,20 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
       observedAt,
       observationFinishedAt: new Date().toISOString(),
       atomicSnapshot: false,
+      ...(taskAccess ? { taskAccess: requestedAccess ?? {
+        operation: taskAccess.operation, state: "unknown", reason: "probe_timeout_or_error", policy: "not_verified",
+        observation: "not_verified", operationVerified: false,
+      }, serviceAccount: { effectiveUid: process.geteuid?.() ?? null, effectiveGid: process.getegid?.() ?? null } } : {}),
       authentication: {
         mode: authenticationMode,
         requestAdmitted: true, // The configured server accepted this MCP call.
-        principalVerified: false,
-        scopesVerified: false,
+        method: requestAuth?.method ?? "unverified",
+        principalKind: requestAuth?.method === "oauth" ? "oauth_client" :
+          requestAuth?.method === "static_bearer" ? "shared_bearer" : "unverified",
+        principalVerified: requestAuth?.method === "oauth" && requestAuth.clientVerified,
+        humanUserVerified: false,
+        scopesVerified: requestAuth?.method === "oauth",
+        ...(requestAuth?.method === "oauth" ? { checkedScope: "mcp:tools", expiresAtUnixSeconds: requestAuth.expiresAt } : {}),
         oauthReadiness: config.oauthEnabled ? "not_probed" : "not_enabled",
       },
       node: {
@@ -97,9 +110,13 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
       },
       effectiveAccess: {
         mode: policy.mode,
-        fileAccess: policy.restricted ? "restricted_to_approved_roots" : "unrestricted_by_reach_policy",
+        policyCurrent: policy.policyCurrent,
+        fileAccess: !policy.policyCurrent ? "blocked_pending_policy_reload" :
+          policy.restricted ? "restricted_to_approved_roots" : "unrestricted_by_reach_policy",
         shellExecution: policy.allowExecution ? "allowed_by_reach_policy" : "disabled_by_reach_policy",
         shellSandboxed: false,
+        hostExecutionAuthority: !policy.allowExecution ? "disabled" : policy.mode === "legacy-unrestricted"
+          ? "legacy_host_account" : "operator_enabled_host_account",
         elevatedExecutionRisk: policy.restricted && policy.allowExecution,
       },
       capabilities: {
@@ -140,8 +157,15 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
         ]),
         "Never bypass a deliberate policy denial or retry an uncertain side effect.",
         "Capability results are observed at different times; recheck authority and target before any effect.",
-        "An admitted MCP request does not prove OAuth storage readiness, principal identity or scope.",
+        "Request authentication evidence refers to this call. An OAuth client grant does not establish a human identity or the scope of a future job.",
       ],
     });
   });
+  server.registerTool("reach_probe_workspace_write", {
+    title: "Verify a disposable file write",
+    description: "Explicitly verify write, reread and cleanup in an already authorized test directory. Creates one private, random temporary file. No existing file is written. The result covers only this directory at the time observed.",
+    inputSchema: { directory: z.string().min(1).max(4096).refine(value => !value.includes("\\0")) },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, async ({ directory }) => runAuditedTool(services.fileService.audit, "reach_probe_workspace_write",
+    () => probeWorkspaceWrite(services.fileService, directory)));
 }

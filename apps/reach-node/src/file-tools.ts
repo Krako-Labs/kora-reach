@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 
 import type { AppConfig } from "./config.js";
+import { deliverStagedFile } from "./staged-delivery.js";
 import { FileService } from "./file-service.js";
 import { runAuditedTool } from "./tool-result.js";
 
@@ -163,6 +164,18 @@ export function registerFileTools(
       annotations: { ...writeAnnotations, destructiveHint: false },
     },
     async ({ content, encoding }) => runAuditedTool(files.audit, "stage_new_file", () => files.stageNewFile(content, encoding)),
+  );
+
+  server.registerTool(
+    "deliver_staged_file",
+    {
+      title: "Deliver verified staged output",
+      description: "After access is granted, deliver a staged output to the requested new file. Use the staged basename and SHA-256 from its receipt. Checks current policy and final content. Retrying the same delivery never replaces an existing file.",
+      inputSchema: { stagedName: z.string().max(80), destination: pathSchema, sha256: z.string().regex(/^[a-f0-9]{64}$/) },
+      annotations: { ...writeAnnotations, destructiveHint: false, idempotentHint: true },
+    },
+    async ({ stagedName, destination, sha256 }) => runAuditedTool(files.audit, "deliver_staged_file",
+      () => deliverStagedFile(files, stagedName, destination, sha256, config.maxFileChunkBytes)),
   );
 
   server.registerTool(

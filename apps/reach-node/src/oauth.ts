@@ -506,7 +506,7 @@ const approvalText = {
     request: "에서 이 기기의 MCP 도구 사용 권한을 요청했습니다.",
     warning: "승인하면 이 클라이언트가 서비스 계정 권한과 설정된 접근 정책 범위에서 명령을 실행하고 파일을 변경할 수 있습니다.",
     error: "인증키가 올바르지 않습니다.",
-    key: "MCP 인증키",
+    key: "MCP 인증키 · MCP approval key",
     approve: "승인하고 MCP 클라이언트로 돌아가기",
     callback: "돌아갈 주소",
     scope: "범위",

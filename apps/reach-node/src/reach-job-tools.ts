@@ -1,15 +1,16 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { ReachJobManager } from "./reach-job-manager.js";
-import { successResult } from "./tool-result.js";
+import { executionScopeSchema } from "./workspace-policy.js";
+import { runTool, successResult } from "./tool-result.js";
 
-export function registerReachJobTools(server: McpServer, jobs: ReachJobManager): void {
-  server.registerTool("reach_job_start", {
+export function registerReachJobTools(server: McpServer, jobs: ReachJobManager, exposeHostExecution = true): void {
+  if (exposeHostExecution) server.registerTool("reach_job_start", {
     title: "Start an approved durable local job",
     description: "Run an already authorized command with a detached local runner and persisted status. Uses the existing execution/workspace policy and the service account's OS permissions; not an OS sandbox. The job may continue after Node restart or chat disconnect. Do not include credentials in command text. If the outcome of starting is uncertain, inspect existing jobs before retrying. Does not call another model.",
-    inputSchema: { command: z.string().min(1).max(32768), cwd: z.string().min(1).optional() },
+    inputSchema: { executionScope: executionScopeSchema.optional(), command: z.string().min(1).max(32768), cwd: z.string().min(1).optional() },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  }, async ({ command, cwd }) => successResult({ job: await jobs.start(command, cwd) }));
+  }, async ({ command, cwd, executionScope }) => runTool(async () => ({ job: await jobs.start(command, cwd, undefined, executionScope) })));
 
   server.registerTool("reach_job_list", {
     title: "List durable local jobs",

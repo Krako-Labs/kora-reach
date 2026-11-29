@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { funnelEndpoint, publishFunnel } from "../scripts/setup-work.mjs";
+
+const endpoint = "https://reach-qa.tail.example.ts.net/mcp";
+const hostname = new URL(endpoint).hostname;
+function fixture(initial = {}) {
+  let config = initial;
+  const actions = [];
+  return { actions, run(argv) {
+    actions.push(argv);
+    if (argv[0] === "status") return JSON.stringify({ BackendState: "Running", Self: { Online: true, DNSName: hostname + "." } });
+    if (argv[0] === "serve") return JSON.stringify(config);
+    if (argv[0] === "funnel") {
+      config = { AllowFunnel: { [hostname + ":443"]: true }, Web: { [hostname + ":443"]: { Handlers: { "/": { Proxy: argv.at(-1) } } } } };
+      return "";
+    }
+    throw Error("Unexpected command");
+  } };
+}
+test("a dedicated Funnel publishes exactly once and a subsequent setup reuses it", () => {
+  const f = fixture();
+  assert.equal(funnelEndpoint(f.run), endpoint);
+  assert.equal(publishFunnel(endpoint, 3241, f.run), "configured");
+  assert.equal(publishFunnel(endpoint, 3241, f.run), "reused");
+  assert.deepEqual(f.actions.filter(a => a[0] === "funnel"), [["funnel", "--bg", "--https=443", "http://127.0.0.1:3241"]]);
+});
+test("the Work installer preserves other routes and stops on a device identity change", () => {
+  const f = fixture({ Web: { other: {} } });
+  assert.throws(() => publishFunnel(endpoint, 3241, f.run), /already serves/);
+  assert.throws(() => publishFunnel("https://different.example/mcp", 3241, f.run), /hostname has changed/);
+  assert.throws(() => publishFunnel(endpoint, 0, f.run), /Invalid local port/);
+  assert.equal(f.actions.some(a => a[0] === "funnel"), false);
+});
+test("an unavailable Tailscale session cannot provide a public endpoint", () => {
+  assert.throws(() => funnelEndpoint(() => JSON.stringify({ BackendState: "NeedsLogin" })), /sign-in/);
+});

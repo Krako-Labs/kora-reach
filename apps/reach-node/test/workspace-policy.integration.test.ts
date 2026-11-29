@@ -301,6 +301,11 @@ describe("workspace policy over real HTTP", () => {
       const recovered = await f.wait(live.id, "running");
       expect(recovered.runId).toBe(live.runId);
       expect(recovered.recovery).toBe("attached");
+      expect(recovered).toMatchObject({ contentAccess: "withheld", command: "", cwd: "", output: "", artifacts: [] });
+      const listed = (await f.tool("reach_job_list", {})).structuredContent;
+      expect(JSON.stringify(listed)).not.toContain("launches.txt");
+      const hidden = await f.tool("reach_job_status", { jobId: finished.id });
+      expect(hidden.structuredContent).toMatchObject({ job: { contentAccess: "withheld", status: "succeeded", output: "" } });
       const nodeId = ((await (await f.api("/api/reach/node")).json()) as { node: { id: string } }).node.id;
       const session = await f.api("/api/reach/preview-session", {});
       const cookie = session.headers.get("set-cookie")!.split(";")[0]!;

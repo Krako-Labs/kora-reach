@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { workEndpoint, workHandoff } from "./chatgpt-work.mjs";
+import { workEndpoint, workHandoff, oauthLauncherEnvironment, waitForLocalListener } from "./chatgpt-work.mjs";
 import { checkTailscale, prepareTailscale } from "./tailscale-status.mjs";
 import { doctorLinux } from "./doctor-linux.mjs";
 
@@ -64,13 +64,7 @@ export function renderLinuxLauncher({ nodeDirectory, nodeExecutable, workspace, 
     "#!/bin/sh", "set -eu",
     "export PATH=" + quote(path.dirname(nodeExecutable)) + ':"${PATH:-/usr/local/bin:/usr/bin:/bin}"',
     "export MCP_AUTH_TOKEN=\"$(cat " + quote(tokenFile) + ")\"",
-    ...(chatgptUrl ? [
-      "export MCP_OAUTH_ENABLED=true",
-      "export MCP_PUBLIC_URL=" + quote(new URL(chatgptUrl).origin),
-      "export MCP_OAUTH_ISSUER=" + quote(new URL(chatgptUrl).origin),
-      "export MCP_OAUTH_RESOURCE=" + quote(chatgptUrl),
-      "export MCP_OAUTH_APPROVAL_KEY=\"$(cat " + quote(path.join(stateDirectory, "approval-key")) + ")\"",
-    ] : []),
+    ...oauthLauncherEnvironment(chatgptUrl, stateDirectory),
     "export MCP_ALLOW_NO_AUTH=false",
     "export MCP_HOST=127.0.0.1",
     "export MCP_ENDPOINT=/mcp",
@@ -134,7 +128,7 @@ async function resolveProspectivePath(target) {
   if (missing.length && !(await stat(cursor)).isDirectory()) throw Error("Parent is not a directory: " + cursor);
   return path.join(await realpath(cursor), ...missing);
 }
-async function validateSeparateState(workspace, stateDirectory) {
+export async function validateSeparateState(workspace, stateDirectory) {
   const overlaps = (left, right) => left === right || isChildOf(left, right) || isChildOf(right, left);
   if (overlaps(workspace, stateDirectory) ||
       overlaps(await resolveProspectivePath(workspace), await resolveProspectivePath(stateDirectory))) {
@@ -151,7 +145,7 @@ async function validateMailDirectory(workspace, mailDirectory) {
     throw Error("Mail directory is not a directory.");
   }
 }
-async function checkPort(port) {
+export async function checkPort(port) {
   await new Promise((resolve, reject) => {
     const socket = net.createServer();
     socket.once("error", () => reject(Error("Loopback port is unavailable; choose another --port")));
@@ -290,11 +284,7 @@ export async function setupLinux(args, context = {}) {
   }
   if (options.chatgptUrl && summary.serviceStarted) {
     // systemctl returns before the new listener can accept requests.
-    let report = await doctorLinux(["--state-dir", options.stateDirectory]);
-    for (let retry = 0; retry < 4 && report.health === "not_checked"; retry++) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      report = await doctorLinux(["--state-dir", options.stateDirectory]);
-    }
+    const report = await waitForLocalListener(() => doctorLinux(["--state-dir", options.stateDirectory]));
     summary.localDiagnostic = report.preflight;
     summary.diagnostic = report.status;
     if (report.chatgptWork) Object.assign(summary.chatgptWork, report.chatgptWork);

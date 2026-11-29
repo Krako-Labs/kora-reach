@@ -2,7 +2,12 @@ import http from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { loadConfig } from "../src/config.js";
+import { createServices } from "../src/mcp-server.js";
+import { startHttpServer } from "../src/http-server.js";
 import { PlaywrightBrowserAdapter } from "../src/adapters/playwright-browser.js";
 import { ControlError } from "../src/control-errors.js";
 
@@ -53,6 +58,46 @@ suite.sequential("Playwright managed Chrome adapter", () => {
     await expect(browser.act(tabId, next, "click")).rejects.toMatchObject({ code: "STALE_ELEMENT" });
     await browser.history(tabId, "back"); await browser.history(tabId, "forward"); await browser.history(tabId, "reload");
   }, 20_000);
+
+  it("recovers a read over authenticated MCP and verifies the exact control in real Chrome", async () => {
+    await browser.navigate(tabId, origin);
+    const config = loadConfig({
+      KRAKO_REACH_PROFILE: "desktop", MCP_AUTH_TOKEN: "fixture", MCP_DEFAULT_CWD: root,
+      KRAKO_REACH_STATE_DIR: path.join(root, "mcp-state"), KRAKO_REACH_CONSOLE_ENABLED: "false",
+    }, root);
+    config.port = 0;
+    const services = createServices(config);
+    // Feed the node the isolated browser used by this fixture. Discovery must never start a browser.
+    vi.spyOn(services.browser!, "listTabs")
+      .mockRejectedValueOnce(Object.assign(new Error("fixture reconnect"), { code: "ECONNRESET" }))
+      .mockImplementation(() => browser.listTabs());
+    vi.spyOn(services.browser!, "getTab").mockImplementation(id => browser.getTab(id));
+    vi.spyOn(services.browser!, "snapshot").mockImplementation((id, limit) => browser.snapshot(id, limit));
+    const launch = vi.spyOn(services.browser!, "start");
+    const input = vi.spyOn(services.browser!, "act");
+    const node = await startHttpServer(config, services);
+    const client = new Client({ name: "read-recovery-fixture", version: "1" });
+    try {
+      const address = node.httpServer.address();
+      if (!address || typeof address === "string") throw new Error("Expected a loopback port");
+      const transport = new StreamableHTTPClientTransport(new URL("http://127.0.0.1:" + address.port + "/mcp"), {
+        requestInit: { headers: { Authorization: "Bearer fixture" } },
+      });
+      await client.connect(transport);
+      const target = { session: "managed", bundle: "com.google.Chrome", title: "Control test", origin, accountControl: "Name" };
+      const check = (accountControl: string) => client.callTool({
+        name: "control_observe", arguments: { target: { ...target, accountControl }, controlName: "Mutate" },
+      });
+      expect((await check("Name")).structuredContent).toMatchObject({ verified: true, route: "cdp", attempts: ["cdp_retry"] });
+      expect((await check("Other fixture account")).structuredContent).toMatchObject({ verified: false, status: "account_unverified" });
+      expect(launch).not.toHaveBeenCalled();
+      expect(input).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+      await node.close();
+      vi.restoreAllMocks();
+    }
+  }, 15_000);
 
   it("enforces expected origins and bounded wait timeouts", async () => {
     await expect(browser.navigate(tabId, `${origin}/next`, "https://example.com")).rejects.toMatchObject({ code: "UNEXPECTED_ORIGIN" });

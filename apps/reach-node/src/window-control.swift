@@ -38,7 +38,8 @@ func matchesTitle(_ w: AXUIElement, _ pid: pid_t, _ title: String) -> Bool {
     return aligned.count == 1 && aligned[0][kCGWindowName as String] as? String == title
 }
 let args = Array(CommandLine.arguments.dropFirst())
-guard args.count == 6 else { end("invalid") }
+guard (6...7).contains(args.count) else { end("invalid") }
+let accountControl = args.count == 7 ? args[6] : ""
 let (mode, bundle, title, origin, name) = (args[0], args[1], args[2], args[3], args[4])
 if mode == "discover" {
     let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],0) as? [[String:Any]] ?? []
@@ -140,6 +141,7 @@ guard matches.count == 1 else { end(matches.isEmpty ? "window_missing" : "ambigu
 let (app,w) = matches[0]
 if let expected = Int32(args[5]), expected != 0 && app.processIdentifier != expected { end("target_changed") }
 var queue = [w], seen = Set<AXUIElement>(), web: [AXUIElement] = [], actions: [AXUIElement] = [], names: [String] = []
+var accountMarkers: [AXUIElement] = []
 var i = 0
 while i < queue.count && i < 3000 {
     let e = queue[i]; i += 1
@@ -151,13 +153,14 @@ while i < queue.count && i < 3000 {
     if !text.isEmpty && ["AXButton","AXLink","AXMenuButton","AXCheckBox","AXRadioButton"].contains(role) {
         if names.count < 80 { names.append(String(text.prefix(180))) }
         if text == name { actions.append(e) }
+        if !accountControl.isEmpty && text == accountControl { accountMarkers.append(e) }
     }
     queue.append(contentsOf: nodes(e,"AXChildren"))
 }
 if origin != "" {
     // Bind actions to one document; identical labels in browser chrome/iframes must not be pressed.
     guard web.count == 1, let url = attr(web[0],"AXURL") as? URL, normOrigin(url) == origin else { end("origin_unverified") }
-    actions = actions.filter { element in
+    func belongsToDocument(_ element: AXUIElement) -> Bool {
         var current: CFTypeRef? = element
         for _ in 0..<80 {
             guard let parent = current, CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
@@ -166,9 +169,12 @@ if origin != "" {
         }
         return false
     }
+    actions = actions.filter(belongsToDocument)
+    accountMarkers = accountMarkers.filter(belongsToDocument)
 }
 if i < queue.count { end("incomplete_tree") }
-if mode == "observe" { end("observed", ["controls":names, "matched":actions.count, "pid":app.processIdentifier]) }
+if !accountControl.isEmpty && accountMarkers.count != 1 { end("account_unverified") }
+if mode == "observe" { end("observed", ["controls":names, "matched":actions.count, "pid":app.processIdentifier, "accountMatched": accountMarkers.count == 1]) }
 guard mode == "press", actions.count == 1, matchesTitle(w,app.processIdentifier,title) else { end("target_changed") }
 let code = AXUIElementPerformAction(actions[0], kAXPressAction as CFString)
 end(code == .success ? "dispatched" : "outcome_unknown")

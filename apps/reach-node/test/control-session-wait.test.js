@@ -4,18 +4,19 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { beforeEach, afterEach, it, expect, vi } from "vitest";
 
-const native = vi.hoisted(() => ({ locked: true, presses: 0, observes: 0, output: "", uncertain: false, dispatchLock: false }));
+const native = vi.hoisted(() => ({ selections: 0, locked: true, presses: 0, observes: 0, output: "", uncertain: false, dispatchLock: false }));
 vi.mock("node:child_process", async importOriginal => {
   const actual = await importOriginal();
   const execFile = (...args) => actual.execFile(...args);
   execFile[Symbol.for("nodejs.util.promisify.custom")] = async (cmd, args, options) => {
+    if (cmd === "/usr/bin/osascript" && !args.includes("discover")) native.selections++;
     const helper = cmd.includes("window-control") || args[0]?.includes("window-control");
     if (!helper) throw new Error("Unexpected subprocess in fixture");
     const mode = cmd.includes("window-control") ? args[0] : args[1];
     if (mode === "discover") throw new Error("Native window discovery unavailable in fixture");
     if (mode === "observe") {
       native.observes++;
-      return { stdout: JSON.stringify(native.locked ? {status:"session_locked"} : {status:"observed",matched:1,pid:4242}) };
+      return { stdout: JSON.stringify(native.locked ? {status:"session_locked"} : {status:"observed",matched:1,pid:4242,accountMatched:true}) };
     }
     if (mode === "press") {
       if (native.dispatchLock) return {stdout:JSON.stringify({status:"session_locked"})};
@@ -53,7 +54,7 @@ beforeEach(async()=>{
   root=await mkdtemp(path.join(os.tmpdir(),"reach-session-wait-test-"));
   config=loadConfig({MCP_AUTH_TOKEN:"fixture",MCP_DEFAULT_CWD:root,KRAKO_REACH_STATE_DIR:path.join(root,"state")},root);
   services=createServices(config);
-  Object.assign(native,{locked:true,presses:0,observes:0,output:path.join(root,"result"),uncertain:false,dispatchLock:false});
+  Object.assign(native,{selections:0,locked:true,presses:0,observes:0,output:path.join(root,"result"),uncertain:false,dispatchLock:false});
   now=Date.now();
   vi.spyOn(Date,"now").mockImplementation(()=>now);
   boot();
@@ -217,4 +218,80 @@ macTest("keeps the window discovery error for a target with no browser route", a
   const result = await handlers.control_discover({ bundle: "org.example.QC", titleContains: "QC" });
   expect(result.isError).toBe(true);
   expect(listManaged).not.toHaveBeenCalled();
+});
+
+const readTarget = { session: "existing", bundle: "com.google.Chrome", title: "QC", origin: "https://example.org", accountControl: "Account A" };
+const readTab = { id: "read-tab", title: readTarget.title, origin: readTarget.origin, url: readTarget.origin };
+const snapshot = (names = ["Status ready", "Account A"]) => ({
+  tabId: readTab.id, generation: 1, origin: readTab.origin, truncated: false,
+  elements: names.map((name, index) => ({ ref: String(index), name, role: "button", tag: "button" })),
+});
+const readControl = (target = readTarget) => call("control_observe", { target, controlName: "Status ready" });
+
+macTest("recovers the original browser read after a transient failure in one request", async () => {
+  const list = vi.fn().mockResolvedValue([readTab]);
+  list.mockRejectedValueOnce(Object.assign(new Error("fixture link reset"), { code: "ECONNRESET" }));
+  services.existingChrome = { listTabs: list, getTab: vi.fn().mockResolvedValue(readTab), snapshot: vi.fn().mockResolvedValue(snapshot()) };
+  const managed = vi.spyOn(services.browser, "listTabs");
+  expect(await readControl()).toMatchObject({ status: "verified", verified: true, route: "cdp", attempts: ["cdp_retry"] });
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(managed).not.toHaveBeenCalled();
+  expect(native.observes).toBe(0);
+  expect(native.selections + native.presses).toBe(0);
+});
+
+macTest("remembers a scoped fallback after restart, checks it again and recovers CDP if it stops working", async () => {
+  native.locked = false;
+  const list = vi.fn().mockRejectedValue(Object.assign(new Error("fixture timeout"), { code: "ETIMEDOUT" }));
+  const port = { listTabs: list, getTab: vi.fn().mockResolvedValue(readTab), snapshot: vi.fn().mockResolvedValue(snapshot()) };
+  services.existingChrome = port;
+  expect(await readControl()).toMatchObject({ verified: true, route: "ax", attempts: ["cdp_retry", "cdp_unavailable", "observed"] });
+  expect(list).toHaveBeenCalledTimes(2);
+  boot();
+  expect(await readControl()).toMatchObject({ verified: true, route: "ax", attempts: ["last_verified_ax", "observed"] });
+  expect(list).toHaveBeenCalledTimes(2);
+  native.locked = true;
+  list.mockResolvedValue([readTab]);
+  expect(await readControl()).toMatchObject({ verified: true, route: "cdp", attempts: ["last_verified_ax", "session_locked"] });
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(native.selections + native.presses).toBe(0);
+});
+
+macTest("does not retry permission denial, change browser profiles, or accept an unverified account", async () => {
+  const list = vi.fn().mockRejectedValue(Object.assign(new Error("access denied"), { code: "EACCES" }));
+  services.existingChrome = { listTabs: list, getTab: vi.fn().mockResolvedValue(readTab), snapshot: vi.fn().mockResolvedValue(snapshot(["Status ready", "Account B"])) };
+  const managed = vi.spyOn(services.browser, "listTabs");
+  expect(await readControl()).toMatchObject({ verified: false, status: "session_locked" });
+  expect(list).toHaveBeenCalledTimes(1);
+  list.mockResolvedValue([readTab]);
+  const nativeCalls = native.observes;
+  expect(await readControl()).toMatchObject({ verified: false, status: "account_unverified" });
+  expect(native.observes).toBe(nativeCalls);
+  expect(managed).not.toHaveBeenCalled();
+  expect(native.selections + native.presses).toBe(0);
+});
+
+macTest("scoped tab discovery never enumerates another browser session", async () => {
+  const list = vi.fn().mockResolvedValue([readTab]);
+  services.existingChrome = { listTabs: list };
+  const managed = vi.spyOn(services.browser, "listTabs").mockResolvedValue([readTab]);
+  const discover = session => call("control_discover", { bundle: readTarget.bundle, origin: readTarget.origin, titleContains: readTarget.title, session });
+  const existing = await discover("existing");
+  expect(existing.attached).toEqual([{ title: readTab.title, origin: readTab.origin }]);
+  expect(existing.managed).toBeUndefined();
+  expect(managed).not.toHaveBeenCalled();
+  const owned = await discover("managed");
+  expect(owned.managed).toHaveLength(1);
+  expect(owned.existingTabs).toBeUndefined();
+  expect(owned.attached).toBeUndefined();
+  expect(list).toHaveBeenCalledTimes(1);
+});
+
+macTest("rejects a same-origin tab that navigated during observation", async () => {
+  services.existingChrome = {
+    listTabs: async () => [readTab], snapshot: async () => snapshot(),
+    getTab: async () => ({ ...readTab, title: "Other account page" }),
+  };
+  expect(await readControl()).toMatchObject({ verified: false, status: "target_changed" });
+  expect(native.observes + native.selections + native.presses).toBe(0);
 });

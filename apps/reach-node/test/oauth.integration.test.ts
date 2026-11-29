@@ -273,6 +273,14 @@ describe("OAuth 2.1 MCP authorization", () => {
     try {
       const tools = await client.listTools();
       expect(tools.tools.some((tool) => tool.name === "run_script")).toBe(true);
+      const report = await client.callTool({ name: "reach_preflight", arguments: {} });
+      expect(report.structuredContent).toMatchObject({ authentication: {
+        method: "oauth", principalKind: "oauth_client", principalVerified: true, humanUserVerified: false,
+        scopesVerified: true, checkedScope: "mcp:tools", expiresAtUnixSeconds: expect.any(Number),
+      } });
+      for (const sensitive of [tokens.access_token, tokens.refresh_token, registered.client_id]) {
+        expect(JSON.stringify(report)).not.toContain(sensitive);
+      }
     } finally {
       await transport.terminateSession();
       await client.close();

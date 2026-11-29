@@ -21,12 +21,18 @@ function oauthResourceMetadataUrl(config: AppConfig): string {
   return new URL(`/.well-known/oauth-protected-resource${suffix}`, resource).href;
 }
 
+// A receipt for this HTTP request only. Never forward the token, client ID, or other OAuth fields.
+export type VerifiedRequestAuth =
+  | { method: "static_bearer" | "upstream_or_disabled" }
+  | { method: "oauth"; clientVerified: boolean; expiresAt: number };
+
 export function createBearerAuth(
   config: AppConfig,
   oauthVerifier?: OAuthTokenVerifier,
 ): RequestHandler {
   return async (request, response, next) => {
     if (config.allowNoAuth && !config.authToken && !oauthVerifier) {
+      response.locals.reachAuth = { method: "upstream_or_disabled" } satisfies VerifiedRequestAuth;
       next();
       return;
     }
@@ -35,6 +41,7 @@ export function createBearerAuth(
     const match = authorization?.match(/^Bearer\s+(.+)$/i);
     const suppliedToken = match?.[1];
     if (suppliedToken && config.authToken && tokensEqual(suppliedToken, config.authToken)) {
+      response.locals.reachAuth = { method: "static_bearer" } satisfies VerifiedRequestAuth;
       next();
       return;
     }
@@ -49,6 +56,9 @@ export function createBearerAuth(
           authInfo.resource?.href === expectedResource &&
           authInfo.scopes.includes("mcp:tools")
         ) {
+          response.locals.reachAuth = {
+            method: "oauth", clientVerified: Boolean(authInfo.clientId), expiresAt: authInfo.expiresAt,
+          } satisfies VerifiedRequestAuth;
           next();
           return;
         }

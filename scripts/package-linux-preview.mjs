@@ -112,7 +112,7 @@ export async function collectPreviewInputs(root, { withMail = false } = {}) {
   const fixed = [
     "package.json", "LICENSE", "NOTICE",
     "apps/reach-node/package.json", "apps/reach-node/package-lock.json", "apps/reach-node/LICENSE",
-    "scripts/setup-linux.mjs", "scripts/doctor-linux.mjs", "scripts/access-doctor.mjs", "scripts/chatgpt-work.mjs", "scripts/tailscale-status.mjs", "scripts/tailscale-apt-source.py",
+    "scripts/setup-linux.mjs", "scripts/setup-work.mjs", "scripts/doctor-linux.mjs", "scripts/access-doctor.mjs", "scripts/chatgpt-work.mjs", "scripts/tailscale-status.mjs", "scripts/tailscale-apt-source.py",
     "docs/LINUX_SETUP.md", "docs/CHATGPT_FIRST_MCP.md",
     ...(withMail ? ["apps/reach-mail/package.json", "apps/reach-mail/README.md",
       "apps/reach-mail/LICENSE", "apps/reach-mail/NOTICE", "docs/NAS_MAIL_INTEGRATION.md"] : []),
@@ -281,7 +281,7 @@ export async function packageLinuxPreview(args) {
     const runtimeFiles = new Set(inputs.runtimeSource);
     for (const file of inputs.source.files.filter(file => runtimeFiles.has(file.path))) await copyChecked(root, stage, file);
     for (const file of inputs.built.files) await copyChecked(root, stage, file);
-    for (const file of ["bin/kora.js", "scripts/setup-linux.mjs", "scripts/doctor-linux.mjs",
+    for (const file of ["bin/kora.js", "scripts/setup-linux.mjs", "scripts/setup-work.mjs", "scripts/doctor-linux.mjs",
       ...(options.withMail ? ["apps/reach-mail/bin/reach-mail.mjs"] : [])]) {
       await chmod(path.join(stage, file), 0o755);
     }

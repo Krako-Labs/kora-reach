@@ -16,6 +16,7 @@ const CORE_TOOLS = [
   "apply_patch",
   "chmod_path",
   "copy_path",
+  "deliver_staged_file",
   "download_file",
   "exec_command",
   "hash_file",
@@ -47,7 +48,7 @@ const CONTROL_TOOLS = [
   "computer_status", "computer_type",
 ] as const;
 
-const ALL_TOOLS = ["reach_preflight", "reach_goal_create", "reach_goal_record_verification", "reach_goal_status", "reach_job_start", "reach_job_list", "reach_job_status", "reach_job_stop", "control_begin", "control_discover", "control_run", "control_frame", "control_status", "control_repair", ...CORE_TOOLS, ...CONTROL_TOOLS, "kora_local_task", "computer_live_view", "computer_live_frame", "background_computer_status", "background_app_state", "background_app_action"] as const;
+const ALL_TOOLS = ["reach_preflight", "reach_probe_workspace_write", "reach_goal_create", "reach_goal_record_verification", "reach_goal_status", "reach_job_start", "reach_job_list", "reach_job_status", "reach_job_stop", "control_begin", "control_discover", "control_observe", "control_run", "control_frame", "control_status", "control_repair", ...CORE_TOOLS, ...CONTROL_TOOLS, "kora_local_task", "computer_live_view", "computer_live_frame", "background_computer_status", "background_app_state", "background_app_action"] as const;
 
 type ToolName = (typeof ALL_TOOLS)[number];
 type ToolResult = Awaited<ReturnType<Client["callTool"]>>;
@@ -353,6 +354,15 @@ describe.sequential("all registered MCP tools", () => {
     expect(await callError("stage_new_file", {
       content: "invalid!", encoding: "base64",
     })).toMatch(/invalid base64/i);
+    const receipt = await callOk("stage_new_file", { content: "KORA delivery test" });
+    try {
+      const args = { stagedName: path.basename(String(receipt.path)), sha256: receipt.sha256,
+        destination: path.join(testRoot, "text/nested/delivery.txt") };
+      expect(await callOk("deliver_staged_file", args)).toMatchObject({ status: "delivered", existing: false });
+      expect(await callOk("deliver_staged_file", args)).toMatchObject({ verified: true, existing: true });
+    } finally {
+      await callOk("remove_path", { path: receipt.path });
+    }
     const unicodeText = "A😀한글B";
     await callOk("write_file", {
       path: "text/nested/unicode.txt",

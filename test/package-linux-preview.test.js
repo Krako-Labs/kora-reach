@@ -26,6 +26,7 @@ async function fixture() {
     "apps/reach-node/dist/src/reach-runner.mjs": "// fixture detached runner\n",
     "bin/kora.js": "// fixture CLI\n",
     "src/core.js": "// fixture core\n",
+    "scripts/setup-work.mjs": "// fixture Work entry point\n",
     "scripts/setup-linux.mjs": "// fixture setup\n",
     "scripts/chatgpt-work.mjs": "// fixture web connection\n",
     "scripts/tailscale-apt-source.py": "# fixture signed source installer\n",

@@ -332,6 +332,10 @@ export class ProcessManager {
     };
   }
 
+  workingDirectory(sessionId: string): string {
+    return this.#require(sessionId).cwd;
+  }
+
   async write(
     sessionId: string,
     input: string,
