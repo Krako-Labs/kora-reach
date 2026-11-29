@@ -19,7 +19,7 @@ function fixture(initial = {}) {
   } };
 }
 test("a dedicated Funnel publishes exactly once and a subsequent setup reuses it", () => {
-  const f = fixture();
+  const f = fixture(null);
   assert.equal(funnelEndpoint(f.run), endpoint);
   assert.equal(publishFunnel(endpoint, 3241, f.run), "configured");
   assert.equal(publishFunnel(endpoint, 3241, f.run), "reused");

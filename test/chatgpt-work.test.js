@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inspectWorkRoute, workEndpoint } from "../scripts/chatgpt-work.mjs";
+import { awaitWorkRoute, inspectWorkRoute, waitForLocalListener, workEndpoint } from "../scripts/chatgpt-work.mjs";
 
 const origin = "https://reach.example.com";
 const endpoint = origin + "/mcp";
@@ -47,4 +47,25 @@ test("the web probe uses the configured host without credentials and requires al
     }, 200);
     assert.deepEqual(result, failure ? { status: "pending", check: failure } : { status: "ready_for_registration" });
   }
+});
+
+test("Work waits for the same device through prolonged DNS startup, then verifies its public route", async () => {
+  const device = { expectedNodeId: "node-test", route: { status: "pending", retryable: true } };
+  const pending = { preflight: "pass", chatgptWork: device };
+  const ready = { preflight: "pass", chatgptWork: { ...device, route: { status: "ready_for_registration" } } };
+  const waits = [];
+  const result = await awaitWorkRoute(pending, async () => waits.length < 4 ? pending : ready, async ms => waits.push(ms));
+  assert.deepEqual(waits, [2000, 4000, 8000, 15000]);
+  assert.equal(result, ready);
+  await assert.rejects(() => awaitWorkRoute(pending, async () => ({
+    ...ready, chatgptWork: { ...ready.chatgptWork, expectedNodeId: "different-device" },
+  }), async () => {}), /identity changed/);
+  const denied = { ...pending, chatgptWork: { ...device, route: { status: "pending", check: "mcp_authentication" } } };
+  assert.equal(await awaitWorkRoute(denied, () => assert.fail("Permanent denial must not retry")), denied);
+});
+test("fresh service startup waits for a private configured listener and stops at the first live result", async () => {
+  let attempts = 0;
+  const result = await waitForLocalListener(async () => ({ configuration: "pass", health: ++attempts === 3 ? "pass" : "not_checked" }), async () => {});
+  assert.equal(attempts, 3);
+  assert.equal(result.health, "pass");
 });

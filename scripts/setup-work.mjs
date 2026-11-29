@@ -37,7 +37,7 @@ export function publishFunnel(endpoint, port, run = runTailscale) {
   const current = state();
   if (matches(current)) return "reused";
   // A new Funnel is allowed only on a device with an empty Serve configuration.
-  if (!current || Array.isArray(current) || Object.keys(current).length) throw Error("This device already serves another route. Keep that route and supply a dedicated HTTPS endpoint.");
+  if (current !== null && (typeof current !== "object" || Array.isArray(current) || Object.keys(current).length)) throw Error("This device already serves another route. Keep that route and supply a dedicated HTTPS endpoint.");
   run(["funnel", "--bg", "--https=443", proxy]);
   if (!matches(state())) throw Error("The new Funnel route is awaiting Tailscale confirmation.");
   return "configured";
