@@ -1,6 +1,6 @@
 # Check access for one task
 
-Call `reach_preflight` with the operation and exact path before reporting a file or shell access blocker. The default call still describes the node's configured capabilities. A successful HTTP request verifies that the node received the call. Each task observation covers one target at the time of the check.
+Call `reach_preflight` with the operation and exact path before reporting a file or shell access blocker. For several independent paths, pass up to eight operations as an array. Results follow the input order, so a denied path can remain pending while an admitted task proceeds. The default call still describes the node's configured capabilities. A successful HTTP request verifies that the node received the call. Each task observation covers one target at the time of the check.
 
 - [Check one path](#check-one-path)
 - [Verify a write](#verify-a-write)

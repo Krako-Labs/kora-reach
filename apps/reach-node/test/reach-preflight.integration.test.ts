@@ -291,6 +291,14 @@ describe("operation-specific access and shell admission", () => {
     expect(await check({ operation: "create_file", expectedVolumeRoot: "absent-volume", path: "absent-volume/next" })).toMatchObject({
       state: "unknown", reason: "expected_volume_or_parent_missing",
     });
+    const batch = await f.call({ taskAccess: [
+      { operation: "read_file", path: path.join(f.root, "not-admitted") },
+      { operation: "read_file", path: data },
+    ] });
+    expect(batch.taskAccess).toMatchObject([
+      { policy: "denied", reason: "WORKSPACE_DENIED" },
+      { policy: "admitted", state: "observed", observation: "one_byte_read" },
+    ]);
     expect(await readdir(f.workspace)).toEqual(["input.txt"]);
   });
 

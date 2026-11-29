@@ -27,14 +27,19 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
   const policy = services.fileService.policy ?? new WorkspacePolicy(config);
   server.registerTool("reach_preflight", {
     title: "KORA Reach capability and access preflight",
-    description: "Inspect the connected computer or server before reporting an access blocker. This read-only tool checks effective file/shell policy and configured capabilities. On desktop profiles, use this read-only tool to inspect effective file/shell policy, Chrome connection, and optional macOS permission grants. Supply taskAccess to probe one requested path and operation. It can read one byte or one directory entry and never returns contents or writes a file. Chrome disconnected or GUI unprobed is not proof that Reach is unavailable.",
-    inputSchema: { includeOsPermissions: z.boolean().default(false), includeInstalledServices: z.boolean().default(false), taskAccess: taskAccessSchema.optional() },
+    description: "Inspect the connected computer or server before reporting an access blocker. This read-only tool checks effective file/shell policy and configured capabilities. On desktop profiles, use this read-only tool to inspect effective file/shell policy, Chrome connection, and optional macOS permission grants. Supply taskAccess to probe one requested operation or up to eight independent operations. Continue admitted items when a sibling is blocked. It can read one byte or one directory entry and never returns contents or writes a file. Chrome disconnected or GUI unprobed is not proof that Reach is unavailable.",
+    inputSchema: { includeOsPermissions: z.boolean().default(false), includeInstalledServices: z.boolean().default(false), taskAccess: z.union([taskAccessSchema, z.array(taskAccessSchema).min(1).max(8)]).optional() },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async ({ includeOsPermissions, includeInstalledServices, taskAccess }) => {
     const observedAt = new Date().toISOString();
     const buildIdentity = await readReachBuildIdentity();
     // Independent read-only probes run concurrently under one bounded deadline.
     // A stalled browser/CDP or native permission adapter cannot trap preflight.
+    const inspect = async (item: z.infer<typeof taskAccessSchema>) =>
+      await boundedReadOnlyProbe(() => inspectTaskAccess(services.fileService, item), 3_000) ?? {
+        operation: item.operation, state: "unknown", reason: "probe_timeout_or_error",
+        policy: "not_verified", observation: "not_verified", operationVerified: false,
+      };
     const [managed, attached, rawPermissions, requestedAccess] = await Promise.all([
       services.browser ? boundedReadOnlyProbe(() => services.browser!.status()) : Promise.resolve(undefined),
       services.existingChrome
@@ -43,7 +48,7 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
       includeOsPermissions && services.computer
         ? boundedReadOnlyProbe(() => services.computer!.status())
         : Promise.resolve(undefined),
-      taskAccess ? boundedReadOnlyProbe(() => inspectTaskAccess(services.fileService, taskAccess), 3_000) : Promise.resolve(undefined),
+      Array.isArray(taskAccess) ? Promise.all(taskAccess.map(inspect)) : taskAccess && inspect(taskAccess),
     ]);
     // This opt-in read-only probe extracts only allowlisted launchd keys and
     // never treats observed idleness as permission to activate a new version.
@@ -79,10 +84,10 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
       observedAt,
       observationFinishedAt: new Date().toISOString(),
       atomicSnapshot: false,
-      ...(taskAccess ? { taskAccess: requestedAccess ?? {
-        operation: taskAccess.operation, state: "unknown", reason: "probe_timeout_or_error", policy: "not_verified",
-        observation: "not_verified", operationVerified: false,
-      }, serviceAccount: { effectiveUid: process.geteuid?.() ?? null, effectiveGid: process.getegid?.() ?? null } } : {}),
+      ...(taskAccess ? {
+        taskAccess: requestedAccess,
+        serviceAccount: { effectiveUid: process.geteuid?.() ?? null, effectiveGid: process.getegid?.() ?? null },
+      } : {}),
       authentication: {
         mode: authenticationMode,
         requestAdmitted: true, // The configured server accepted this MCP call.
