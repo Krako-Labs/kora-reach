@@ -7,8 +7,17 @@ const endpoint = origin + "/mcp";
 test("accept only dedicated HTTPS origins or the Reach MCP path", () => {
   for (const value of [origin, origin + "/", endpoint, endpoint + "/"]) assert.equal(workEndpoint(value), endpoint);
   for (const value of ["http://reach.example.com", "https://localhost", "https://127.0.0.1", endpoint + "?token=x",
-    origin + "/other", "https://name:secret@reach.example.com/mcp", endpoint + "#secret"]) {
+    origin + "/other", endpoint + "#secret"]) {
     assert.throws(() => workEndpoint(value), /HTTPS hostname/);
+  }
+});
+
+test("reject Work endpoints with a username, password, or both", () => {
+  for (const [username, password] of [["test-user", ""], ["", "placeholder"], ["test-user", "placeholder"]]) {
+    const url = new URL(endpoint);
+    url.username = username;
+    url.password = password;
+    assert.throws(() => workEndpoint(url.href), /HTTPS hostname/);
   }
 });
 
