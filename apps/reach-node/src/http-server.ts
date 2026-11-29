@@ -148,7 +148,7 @@ export async function startHttpServer(
   const activeRequests = new Set<ActiveRequest>();
   let activeMcpRequests = 0;
   let pendingResume: Promise<void> | undefined;
-  const oauthProvider = config.oauthEnabled ? new ReachOAuthProvider(config) : undefined;
+  const oauthProvider = config.oauthEnabled ? new ReachOAuthProvider(config, services.fileService.policy) : undefined;
   if (oauthProvider) {
     app.get("/.well-known/oauth-protected-resource", (_request, response) => {
       response.set("Access-Control-Allow-Origin", "*").json({

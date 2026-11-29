@@ -24,7 +24,8 @@ import type { Request, Response } from "express";
 
 import { boundedStorage, logOAuthStage, OAuthStorageUnavailable } from "./oauth-storage.js";
 import { tokensEqual } from "./auth.js";
-import type { AppConfig } from "./config.js";
+import { reachCapabilityProfile, type AppConfig } from "./config.js";
+import type { WorkspacePolicy } from "./workspace-policy.js";
 
 export const OAUTH_SCOPES = ["mcp:tools"] as const;
 
@@ -493,7 +494,10 @@ const approvalText = {
     title: "Connect to KORA Reach",
     client: "An MCP client",
     request: " requests access to the MCP tools on this device.",
-    warning: "If you approve, this client can run commands and change files within the service account’s permissions and the configured access policy.",
+    warning: "Approval permits this client to use the device’s configured file tools.",
+    shell: "Host commands can run with the service account’s operating-system permissions.",
+    restricted: "File tools are limited to the approved workspace.",
+    desktop: "Desktop and browser tools are subject to the device’s access settings.",
     error: "The approval key is incorrect.",
     key: "MCP approval key",
     approve: "Approve and return to the MCP client",
@@ -504,7 +508,10 @@ const approvalText = {
     title: "KORA Reach 연결 승인",
     client: "MCP 클라이언트",
     request: "에서 이 기기의 MCP 도구 사용 권한을 요청했습니다.",
-    warning: "승인하면 이 클라이언트가 서비스 계정 권한과 설정된 접근 정책 범위에서 명령을 실행하고 파일을 변경할 수 있습니다.",
+    warning: "승인하면 이 클라이언트가 기기에 설정된 파일 도구를 사용할 수 있습니다.",
+    shell: "호스트 명령은 서비스 계정의 운영체제 권한으로 실행됩니다.",
+    restricted: "파일 도구는 승인된 작업 폴더에서 사용할 수 있습니다.",
+    desktop: "브라우저와 데스크톱 도구에는 기기의 접근 권한이 적용됩니다.",
     error: "인증키가 올바르지 않습니다.",
     key: "MCP 인증키 · MCP approval key",
     approve: "승인하고 MCP 클라이언트로 돌아가기",
@@ -518,8 +525,10 @@ function renderAuthorizationPage(
   params: AuthorizationParams,
   invalidKey: boolean,
   language: keyof typeof approvalText,
+  access: { restricted: boolean; shell: boolean; desktop: boolean },
 ): string {
   const copy = approvalText[language];
+  const warning = [copy.warning, access.restricted && copy.restricted, access.shell && copy.shell, access.desktop && copy.desktop].filter(Boolean).join(" ");
   const clientName = client.client_name || copy.client;
   let redirectHost = params.redirectUri;
   try {
@@ -562,7 +571,7 @@ function renderAuthorizationPage(
   <main>
     <h1>${copy.title}</h1>
     <p><strong>${escapeHtml(clientName)}</strong>${copy.request}</p>
-    <p class="warning">${copy.warning}</p>
+    <p class="warning">${warning}</p>
     ${invalidKey ? `<p class="error">${copy.error}</p>` : ""}
     <form method="post" action="/authorize" autocomplete="off">
       ${fields}
@@ -582,7 +591,7 @@ export class ReachOAuthProvider implements OAuthServerProvider {
   readonly resourceUrl: URL;
   private readonly authorizationCodes = new Map<string, AuthorizationCodeRecord>();
 
-  constructor(private readonly config: AppConfig) {
+  constructor(private readonly config: AppConfig, private readonly policy?: WorkspacePolicy) {
     if (!config.oauthIssuerUrl || !config.oauthResourceUrl || !config.oauthApprovalKey) {
       throw new Error("OAuth configuration is incomplete");
     }
@@ -651,7 +660,10 @@ export class ReachOAuthProvider implements OAuthServerProvider {
         .vary("Accept-Language")
         .set("Content-Language", language)
         .type("html")
-        .send(renderAuthorizationPage(client, { ...params, scopes, resource: new URL(resource) }, Boolean(accessKey), language));
+        .send(renderAuthorizationPage(client, { ...params, scopes, resource: new URL(resource) }, Boolean(accessKey), language, {
+          restricted: this.policy?.restricted ?? false, shell: this.policy?.allowExecution ?? true,
+          desktop: reachCapabilityProfile(this.config) === "desktop",
+        }));
       return;
     }
 

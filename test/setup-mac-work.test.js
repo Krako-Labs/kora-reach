@@ -25,7 +25,7 @@ async function listen(server) {
 }
 const close = server => new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
 
-async function issueToken(base, resource, approval) {
+async function issueToken(base, resource, approval, profile) {
   const redirect = "https://chatgpt.com/connector/oauth/test-callback";
   const registration = await fetch(base + "/register", {
     method: "POST", headers: jsonHeaders, body: JSON.stringify({
@@ -40,6 +40,13 @@ async function issueToken(base, resource, approval) {
     code_challenge: createHash("sha256").update(verifier).digest("base64url"),
     code_challenge_method: "S256", scope: "mcp:tools", state: "fixture", access_key: approval };
   const post = (url, params) => fetch(base + url, { method: "POST", body: new URLSearchParams(params), redirect: "manual" });
+  const { access_key: _private, ...publicRequest } = auth;
+  const consentForm = await fetch(base + "/authorize?" + new URLSearchParams(publicRequest), { headers: { "Accept-Language": "en" } });
+  const text = await consentForm.text();
+  assert.equal(consentForm.status, 200);
+  assert.match(text, /File tools are limited to the approved workspace/);
+  assert.doesNotMatch(text, /Host commands can run/);
+  assert.equal(text.includes("Desktop and browser tools"), profile === "desktop");
   const consent = await post("/authorize", auth);
   assert.equal(consent.status, 303);
   const callback = new URL(consent.headers.get("location"));
@@ -117,7 +124,7 @@ d.lookup = (name, ...args) => lookup(name === "${host}" ? "127.0.0.1" : name, ..
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
         });
         assert.equal((await rpc("tools/list", {})).status, 401);
-        const token = await issueToken(base, endpoint, (await readFile(path.join(state, "approval-key"), "utf8")).trim());
+        const token = await issueToken(base, endpoint, (await readFile(path.join(state, "approval-key"), "utf8")).trim(), profile);
         const tools = (await (await rpc("tools/list", {}, token)).json()).result.tools.map(tool => tool.name);
         assert.ok(tools.includes("write_file") && tools.includes("read_file"));
         assert.ok(!tools.includes("exec_command") && !tools.includes("reach_job_start"));
