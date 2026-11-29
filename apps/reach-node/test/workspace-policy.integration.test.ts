@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, realpath } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, realpath, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import type { AddressInfo } from "node:net";
@@ -54,6 +54,50 @@ async function fixture(allowExecution: boolean, accessMode: "restricted" | "full
 }
 
 describe("workspace policy over real HTTP", () => {
+  it("stages new bytes within the workspace while original delivery remains pending", async () => {
+    const f = await fixture(false);
+    const intended = path.join(f.outside, "original.txt");
+    await writeFile(intended, "keep");
+    await f.start();
+    try {
+      expect((await f.tool("write_file", { path: intended, content: "abc" })).isError).toBe(true);
+      const results = await Promise.all([
+        f.tool("stage_new_file", { content: "abc" }),
+        f.tool("stage_new_file", { content: "YWJj", encoding: "base64" }),
+      ]);
+      const names = [];
+      for (const result of results) {
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          status: "staged", delivery: "pending", bytesWritten: 3,
+          sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        });
+        const staged = result.structuredContent!.path as string;
+        expect(path.dirname(staged)).toBe(await realpath(f.workspace));
+        expect(await readFile(staged, "utf8")).toBe("abc");
+        if (process.platform !== "win32") expect((await stat(staged)).mode & 0o777).toBe(0o600);
+        names.push(path.basename(staged));
+      }
+      expect(new Set(names).size).toBe(2);
+      expect((await readdir(f.workspace)).sort()).toEqual(names.sort());
+      expect(await readFile(intended, "utf8")).toBe("keep");
+    } finally { await f.close(); }
+  });
+
+  it("refuses to stage through a default workspace symlink outside the approved root", async () => {
+    const f = await fixture(false);
+    const redirected = path.join(f.workspace, "redirected");
+    await symlink(f.outside, redirected, "dir");
+    f.config.defaultCwd = redirected;
+    await f.start();
+    try {
+      const result = await f.tool("stage_new_file", { content: "private" });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent?.errorDetails).toMatchObject({ code: "WORKSPACE_DENIED" });
+      expect(await readdir(f.outside)).toEqual([]);
+    } finally { await f.close(); }
+  });
+
   it("rejects control begin, dispatch, background queue and repair under disabled execution", async () => {
     const f = await fixture(false);
     await f.start();

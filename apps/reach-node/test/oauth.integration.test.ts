@@ -193,15 +193,40 @@ describe("OAuth 2.1 MCP authorization", () => {
     expect(loginPage.headers.get("content-security-policy")).toContain(
       "form-action 'self' https://chatgpt.com",
     );
-    expect(await loginPage.text()).toContain("MCP 인증키");
+    expect(loginPage.headers.get("content-language")).toBe("en");
+    const loginHtml = await loginPage.text();
+    expect(loginHtml).toContain('<html lang="en">');
+    expect(loginHtml).toContain("Connect to KORA Reach");
+    expect(loginHtml).toContain("MCP approval key");
 
-    const rejectedLogin = await fetch(`${baseUrl}/authorize`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: form({ ...authorizationValues, access_key: "wrong-key" }),
-      redirect: "manual",
-    });
-    expect(rejectedLogin.status).toBe(401);
+    for (const [preference, language] of [
+      ["ko-KR, en;q=0.5", "ko"],
+      ["ko;q=0.2, en-US;q=0.9", "en"],
+      ["fr", "en"],
+    ] as const) {
+      const page = await fetch(`${baseUrl}/authorize?${form(authorizationValues)}`, {
+        headers: { "accept-language": preference },
+        redirect: "manual",
+      });
+      expect(page.status).toBe(200);
+      expect(page.headers.get("content-language")).toBe(language);
+      expect(await page.text()).toContain(language === "ko" ? "MCP 인증키" : "MCP approval key");
+    }
+
+    for (const [language, message] of [
+      ["en", "The approval key is incorrect."],
+      ["ko", "인증키가 올바르지 않습니다."],
+    ] as const) {
+      const rejectedLogin = await fetch(`${baseUrl}/authorize`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", "accept-language": language },
+        body: form({ ...authorizationValues, access_key: "wrong-key" }),
+        redirect: "manual",
+      });
+      expect(rejectedLogin.status).toBe(401);
+      expect(rejectedLogin.headers.get("content-language")).toBe(language);
+      expect(await rejectedLogin.text()).toContain(message);
+    }
 
     const approvedLogin = await fetch(`${baseUrl}/authorize`, {
       method: "POST",

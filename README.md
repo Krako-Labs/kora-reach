@@ -36,6 +36,8 @@
 
 ## Quick start
 
+**Connecting Ubuntu to ChatGPT Work on the web?** Use the [Linux web setup](docs/LINUX_SETUP.md#connect-web-chat) in this source checkout. It prepares the device for a remote custom MCP connection. The tagged Linux preview predates this setup option. In Work, reuse or create a **remote custom MCP**. Verify the device with `reach_preflight` from the web conversation.
+
 **1. Install the released CLI** — requires Node.js 22.12+ and Git.
 
 ```bash

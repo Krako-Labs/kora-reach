@@ -125,7 +125,7 @@ export function registerFileTools(
     {
       title: "Write file",
       description:
-        accessPrefix(files) + "Create, overwrite, or append to any host file using UTF-8 or base64 content.",
+        accessPrefix(files) + "Create, overwrite, or append to a host file using UTF-8 or base64 content. If a new output cannot be delivered to its requested location, use stage_new_file with its already available content and report delivery as pending.",
       inputSchema: {
         path: pathSchema,
         cwd: cwdSchema,
@@ -149,6 +149,20 @@ export function registerFileTools(
           parseMode(fileMode),
         ),
       ),
+  );
+
+  server.registerTool(
+    "stage_new_file",
+    {
+      title: "Stage a new output file",
+      description: "Save newly generated content in the configured default workspace when final delivery is blocked. Returns a verified staging path and a pending delivery status. Takes no source or destination path and leaves final delivery to a separately authorized step.",
+      inputSchema: {
+        content: z.string().max(4 * Math.ceil(config.maxFileChunkBytes / 3)),
+        encoding: z.enum(["utf8", "base64"]).default("utf8"),
+      },
+      annotations: { ...writeAnnotations, destructiveHint: false },
+    },
+    async ({ content, encoding }) => runAuditedTool(files.audit, "stage_new_file", () => files.stageNewFile(content, encoding)),
   );
 
   server.registerTool(

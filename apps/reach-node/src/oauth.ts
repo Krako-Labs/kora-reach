@@ -488,12 +488,39 @@ function hiddenInput(name: string, value: string | undefined): string {
     : `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
 }
 
+const approvalText = {
+  en: {
+    title: "Connect to KORA Reach",
+    client: "An MCP client",
+    request: " requests access to the MCP tools on this device.",
+    warning: "If you approve, this client can run commands and change files within the service account’s permissions and the configured access policy.",
+    error: "The approval key is incorrect.",
+    key: "MCP approval key",
+    approve: "Approve and return to the MCP client",
+    callback: "Return to",
+    scope: "Scope",
+  },
+  ko: {
+    title: "KORA Reach 연결 승인",
+    client: "MCP 클라이언트",
+    request: "에서 이 기기의 MCP 도구 사용 권한을 요청했습니다.",
+    warning: "승인하면 이 클라이언트가 서비스 계정 권한과 설정된 접근 정책 범위에서 명령을 실행하고 파일을 변경할 수 있습니다.",
+    error: "인증키가 올바르지 않습니다.",
+    key: "MCP 인증키",
+    approve: "승인하고 MCP 클라이언트로 돌아가기",
+    callback: "돌아갈 주소",
+    scope: "범위",
+  },
+} as const;
+
 function renderAuthorizationPage(
   client: OAuthClientInformationFull,
   params: AuthorizationParams,
   invalidKey: boolean,
+  language: keyof typeof approvalText,
 ): string {
-  const clientName = client.client_name || "MCP 클라이언트";
+  const copy = approvalText[language];
+  const clientName = client.client_name || copy.client;
   let redirectHost = params.redirectUri;
   try {
     redirectHost = new URL(params.redirectUri).host;
@@ -512,11 +539,11 @@ function renderAuthorizationPage(
   ].join("\n");
 
   return `<!doctype html>
-<html lang="ko">
+<html lang="${language}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>KRAKO Reach 승인</title>
+  <title>${copy.title}</title>
   <style>
     :root { color-scheme: dark; font-family: ui-sans-serif, system-ui, sans-serif; }
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b1020; color: #e8ecf5; }
@@ -533,17 +560,17 @@ function renderAuthorizationPage(
 </head>
 <body>
   <main>
-    <h1>KRAKO Reach 연결 승인</h1>
-    <p><strong>${escapeHtml(clientName)}</strong>이 이 서버의 MCP 도구 사용 권한을 요청했습니다.</p>
-    <p class="warning">승인하면 연결된 MCP 클라이언트가 서비스 사용자 권한과 설정된 접근 정책 범위에서 명령을 실행하고 파일을 변경할 수 있습니다.</p>
-    ${invalidKey ? '<p class="error">인증키가 올바르지 않습니다.</p>' : ""}
+    <h1>${copy.title}</h1>
+    <p><strong>${escapeHtml(clientName)}</strong>${copy.request}</p>
+    <p class="warning">${copy.warning}</p>
+    ${invalidKey ? `<p class="error">${copy.error}</p>` : ""}
     <form method="post" action="/authorize" autocomplete="off">
       ${fields}
-      <label for="access_key">MCP 인증키</label>
+      <label for="access_key">${copy.key}</label>
       <input id="access_key" name="access_key" type="password" required autofocus autocomplete="current-password">
-      <button type="submit">승인하고 MCP 클라이언트로 돌아가기</button>
+      <button type="submit">${copy.approve}</button>
     </form>
-    <small>콜백 대상: ${escapeHtml(redirectHost)} · 범위: ${escapeHtml(params.scopes?.join(" ") || OAUTH_SCOPES.join(" "))}</small>
+    <small>${copy.callback}: ${escapeHtml(redirectHost)} · ${copy.scope}: ${escapeHtml(params.scopes?.join(" ") || OAUTH_SCOPES.join(" "))}</small>
   </main>
 </body>
 </html>`;
@@ -618,10 +645,13 @@ export class ReachOAuthProvider implements OAuthServerProvider {
     });
 
     if (!accessKey || !tokensEqual(accessKey, this.config.oauthApprovalKey!)) {
+      const language = request.acceptsLanguages("en", "ko") === "ko" ? "ko" : "en";
       response
         .status(accessKey ? 401 : 200)
+        .vary("Accept-Language")
+        .set("Content-Language", language)
         .type("html")
-        .send(renderAuthorizationPage(client, { ...params, scopes, resource: new URL(resource) }, Boolean(accessKey)));
+        .send(renderAuthorizationPage(client, { ...params, scopes, resource: new URL(resource) }, Boolean(accessKey), language));
       return;
     }
 

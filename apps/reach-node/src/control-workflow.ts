@@ -132,9 +132,18 @@ export function registerControlWorkflow(
     ({ bundle, titleContains, origin: site }) =>
       audit("control_discover", async () => {
         const scope: Target = { session: "existing", bundle, title: titleContains, origin: site };
-        const found = await native("discover", scope, "");
-        const sources: Record<string, unknown> = { windows: found.windows ?? [] };
-        if (bundle === "com.google.Chrome" || bundle === "com.apple.Safari") {
+        const isBrowser = bundle === "com.google.Chrome" || bundle === "com.apple.Safari";
+        const sources: Record<string, unknown> = {};
+        try {
+          const found = await native("discover", scope, "");
+          sources.windows = found.windows ?? [];
+        } catch (error) {
+          if (!isBrowser) throw error;
+          // Tab discovery has independent read access even if the window helper failed.
+          sources.windows = [];
+          sources.windowDiscovery = "native_window_discovery_unavailable";
+        }
+        if (isBrowser) {
           try {
             const result = await exec(
               "/usr/bin/osascript",

@@ -9,9 +9,13 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { workEndpoint, workHandoff } from "./chatgpt-work.mjs";
+import { checkTailscale, prepareTailscale } from "./tailscale-status.mjs";
+import { doctorLinux } from "./doctor-linux.mjs";
+
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const valueFlags = new Set(["--workspace", "--state-dir", "--port", "--service", "--mail-dir"]);
-const booleanFlags = new Set(["--dry-run", "--no-start", "--no-install", "--allow-execution", "--help"]);
+const valueFlags = new Set(["--workspace", "--state-dir", "--port", "--service", "--mail-dir", "--chatgpt-url"]);
+const booleanFlags = new Set(["--dry-run", "--no-start", "--no-install", "--allow-execution", "--with-tailscale", "--help"]);
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const unitQuote = value => '"' + String(value).replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%") + '"';
 
@@ -38,26 +42,35 @@ export function parseLinuxSetupArgs(args, homeDirectory = os.homedir()) {
   if (!/^\d+$/.test(portText) || Number(portText) < 1025 || Number(portText) > 65535) {
     throw Error("--port must be an integer between 1025 and 65535");
   }
-  const service = values.get("--service") ?? "none";
+  const chatgptUrl = values.has("--chatgpt-url") ? workEndpoint(values.get("--chatgpt-url")) : undefined;
+  if (flags.has("--with-tailscale") && !chatgptUrl) throw Error("--with-tailscale needs --chatgpt-url.");
+  const service = values.get("--service") ?? (chatgptUrl ? "user" : "none");
   if (!["none", "user"].includes(service)) throw Error("--service must be none or user");
   return {
     workspace: absolute("--workspace", path.join(homeDirectory, "KORA-Workspace")),
     stateDirectory: absolute("--state-dir", path.join(homeDirectory, ".local/share/kora-reach-linux")),
     mailDirectory: values.has("--mail-dir") ? absolute("--mail-dir") : undefined,
     customWorkspace: values.has("--workspace"),
-    port: Number(portText), service,
+    port: Number(portText), service, chatgptUrl, requireTailscale: flags.has("--with-tailscale"),
     dryRun: flags.has("--dry-run"), noStart: flags.has("--no-start"),
     noInstall: flags.has("--no-install"), allowExecution: flags.has("--allow-execution"),
     help: flags.has("--help"),
   };
 }
 
-export function renderLinuxLauncher({ nodeDirectory, nodeExecutable, workspace, stateDirectory, port, mailDirectory }) {
+export function renderLinuxLauncher({ nodeDirectory, nodeExecutable, workspace, stateDirectory, port, mailDirectory, chatgptUrl }) {
   const tokenFile = path.join(stateDirectory, "mcp-token");
   return [
     "#!/bin/sh", "set -eu",
     "export PATH=" + quote(path.dirname(nodeExecutable)) + ':"${PATH:-/usr/local/bin:/usr/bin:/bin}"',
     "export MCP_AUTH_TOKEN=\"$(cat " + quote(tokenFile) + ")\"",
+    ...(chatgptUrl ? [
+      "export MCP_OAUTH_ENABLED=true",
+      "export MCP_PUBLIC_URL=" + quote(new URL(chatgptUrl).origin),
+      "export MCP_OAUTH_ISSUER=" + quote(new URL(chatgptUrl).origin),
+      "export MCP_OAUTH_RESOURCE=" + quote(chatgptUrl),
+      "export MCP_OAUTH_APPROVAL_KEY=\"$(cat " + quote(path.join(stateDirectory, "approval-key")) + ")\"",
+    ] : []),
     "export MCP_ALLOW_NO_AUTH=false",
     "export MCP_HOST=127.0.0.1",
     "export MCP_ENDPOINT=/mcp",
@@ -161,7 +174,7 @@ export async function setupLinux(args, context = {}) {
   const root = context.projectRoot ?? projectRoot;
   const execute = context.run ?? run;
   const options = parseLinuxSetupArgs(args, homeDirectory);
-  if (options.help) return { usage: "node scripts/setup-linux.mjs [--workspace /absolute/path] [--state-dir /absolute/path] [--port 3208] [--allow-execution] [--mail-dir /absolute/path] [--service none|user] [--no-start] [--no-install] [--dry-run]" };
+  if (options.help) return { usage: "node scripts/setup-linux.mjs [--workspace /absolute/path] [--state-dir /absolute/path] [--port 3208] [--allow-execution] [--mail-dir /absolute/path] [--chatgpt-url https://host/mcp] [--with-tailscale] [--service none|user] [--no-start] [--no-install] [--dry-run]" };
   if (platform !== "linux") throw Error("Linux is required. Use setup-mac.mjs for macOS.");
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 12)) throw Error("Node.js 22.12+ is required.");
@@ -171,6 +184,22 @@ export async function setupLinux(args, context = {}) {
   const unitPath = path.join(homeDirectory, ".config/systemd/user/kora-reach.service");
   await validateSeparateState(options.workspace, options.stateDirectory);
   if (await pathExists(options.stateDirectory)) {
+    if (options.chatgptUrl && !options.dryRun) {
+      let report = await doctorLinux(["--state-dir", options.stateDirectory], context.doctorContext);
+      if (report.chatgptWork?.serverUrl !== options.chatgptUrl) {
+        throw Error("The existing installation has a different or unrecorded web endpoint. Keep its connector and run doctor-linux.mjs with its state directory.");
+      }
+      if (options.requireTailscale && report.chatgptWork.tailscaleRequired && report.chatgptWork.tailscale !== "running") {
+        const recovery = (context.prepareTailscale ?? prepareTailscale)();
+        if (recovery.status === "running") report = await doctorLinux(["--state-dir", options.stateDirectory], context.doctorContext);
+        else Object.assign(report.chatgptWork, { tailscale: recovery.status, tailscaleAction: recovery.action });
+      }
+      return {
+        operation: "existing_installation_checked", localDiagnostic: report.preflight, diagnostic: report.status,
+        chatgptWork: { ...report.chatgptWork, approvalKeyFile: path.join(options.stateDirectory, "approval-key") },
+        warnings: report.warnings,
+      };
+    }
     throw Error("State directory already exists. Initial setup will not overwrite or upgrade it.");
   }
   if (options.service === "user" && await pathExists(unitPath)) {
@@ -185,6 +214,7 @@ export async function setupLinux(args, context = {}) {
       throw Error("This package does not include Reach Mail. Use a --with-mail package before selecting --mail-dir.");
     }
   }
+  const tailscale = options.chatgptUrl ? (context.checkTailscale ?? checkTailscale)() : undefined;
   const summary = {
     operation: options.dryRun ? "dry_run" : "configured",
     profile: "server", workspace: options.workspace, stateDirectory: options.stateDirectory,
@@ -193,6 +223,11 @@ export async function setupLinux(args, context = {}) {
     executionAllowed: options.allowExecution, executionSandboxed: false,
     mailConfigured: Boolean(options.mailDirectory),
     publicEndpointConfigured: false, serviceStarted: false,
+    ...(options.chatgptUrl ? { chatgptWork: {
+      ...workHandoff(options.chatgptUrl), tailscale, tailscaleRequired: options.requireTailscale,
+      route: { status: "not_checked" }, expectedNodeId: null,
+      approvalKeyFile: path.join(options.stateDirectory, "approval-key"),
+    } } : {}),
     nasVendorIntegrationVerified: false,
   };
   if (options.dryRun) return summary;
@@ -201,6 +236,11 @@ export async function setupLinux(args, context = {}) {
     await ensurePlainDirectory(path.dirname(unitPath));
     // Read-only manager check before creating state; no sudo or linger change.
     execute("systemctl", ["--user", "show", "--property=Version", "--value"], root);
+  }
+  if (options.requireTailscale && tailscale !== "running") {
+    const recovery = (context.prepareTailscale ?? prepareTailscale)();
+    summary.chatgptWork.tailscale = recovery.status;
+    if (recovery.status !== "running") summary.chatgptWork.tailscaleAction = recovery.action || "Finish private recovery setup on this device and rerun.";
   }
   const entry = path.join(nodeDirectory, "dist/src/server.js");
   if (!options.noInstall) {
@@ -225,6 +265,7 @@ export async function setupLinux(args, context = {}) {
   const privateWrite = (file, content, mode = 0o600) =>
     writeFile(path.join(options.stateDirectory, file), content, { mode, flag: "wx" });
   await privateWrite("mcp-token", randomBytes(48).toString("hex") + "\n");
+  if (options.chatgptUrl) await privateWrite("approval-key", randomBytes(24).toString("base64url") + "\n");
   await privateWrite("policy.json", JSON.stringify({
     version: 2, mode: "restricted", roots: [options.workspace], allowExecution: options.allowExecution,
   }, null, 2) + "\n");
@@ -232,10 +273,11 @@ export async function setupLinux(args, context = {}) {
     version: 1, workspace: options.workspace, state: options.stateDirectory,
     port: options.port, nodeDir: nodeDirectory, mode: "local-only", capabilityProfile: "server",
     service: options.service, mailDirectory: options.mailDirectory,
+    ...(options.chatgptUrl ? { chatgptUrl: options.chatgptUrl, requireTailscale: options.requireTailscale } : {}),
   }, null, 2) + "\n");
   await privateWrite("start.sh", renderLinuxLauncher({
     nodeDirectory, nodeExecutable: process.execPath, workspace: options.workspace,
-    stateDirectory: options.stateDirectory, port: options.port, mailDirectory: options.mailDirectory,
+    stateDirectory: options.stateDirectory, port: options.port, mailDirectory: options.mailDirectory, chatgptUrl: options.chatgptUrl,
   }), 0o700);
   if (options.service === "user") {
     await mkdir(path.dirname(unitPath), { recursive: true, mode: 0o700 });
@@ -246,11 +288,53 @@ export async function setupLinux(args, context = {}) {
       summary.serviceStarted = true;
     }
   }
+  if (options.chatgptUrl && summary.serviceStarted) {
+    // systemctl returns before the new listener can accept requests.
+    let report = await doctorLinux(["--state-dir", options.stateDirectory]);
+    for (let retry = 0; retry < 4 && report.health === "not_checked"; retry++) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      report = await doctorLinux(["--state-dir", options.stateDirectory]);
+    }
+    summary.localDiagnostic = report.preflight;
+    summary.diagnostic = report.status;
+    if (report.chatgptWork) Object.assign(summary.chatgptWork, report.chatgptWork);
+    summary.warnings = report.warnings;
+  }
   return summary;
+}
+
+export function formatWorkSetup(result) {
+  const web = result.chatgptWork;
+  const lines = [
+    "KORA Reach for ChatGPT Work",
+    "Local setup: " + result.operation,
+    "Tailscale: " + web.tailscale + (web.tailscaleRequired ? " (required for private recovery)" : " (optional private recovery)"),
+    "HTTPS route: " + web.route.status + (web.route.check ? " (" + web.route.check + ")" : ""),
+  ];
+  if (web.tailscaleAction) lines.push("Private recovery pending: " + web.tailscaleAction);
+  if (result.operation === "dry_run") return lines.join("\n");
+  if (result.localDiagnostic) lines.push("Local authenticated preflight: " + result.localDiagnostic);
+  if (result.operation === "existing_installation_checked") lines.push("Checked the existing installation. Its settings and keys were preserved.");
+  if (web.route.status === "ready_for_registration") {
+    lines.push("", web.registration, web.pluginsUrl, "Server URL: " + web.serverUrl,
+      "Authentication: " + web.authentication, "On this device, find the approval key in " + web.approvalKeyFile,
+      web.verification, "Expected node ID: " + web.expectedNodeId);
+  } else {
+    if (result.service === "none") lines.push("Start the local node with " + result.launcher);
+    if (result.service === "user" && !result.serviceStarted && result.operation === "configured") lines.push("Start the configured kora-reach.service user unit.");
+    lines.push("Run the Linux doctor after the local service and the HTTPS route are ready. Use the same --state-dir for a custom installation.");
+  }
+  lines.push("ChatGPT Work connection: awaiting verification in Work.");
+  if (result.diagnostic === "fail") lines.push(...(result.warnings || []));
+  return lines.join("\n");
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   setupLinux(process.argv.slice(2))
-    .then(result => console.log(JSON.stringify(result, null, 2)))
+    .then(result => {
+      if (result.chatgptWork) console.log(formatWorkSetup(result));
+      else console.log(JSON.stringify(result, null, 2));
+      if (result.diagnostic === "fail" || result.chatgptWork?.route.status === "pending") process.exitCode = 1;
+    })
     .catch(error => { console.error("KORA Linux setup: " + error.message); process.exitCode = 1; });
 }

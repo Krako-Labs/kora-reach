@@ -6,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { inspectWorkRoute, workEndpoint, workHandoff } from "./chatgpt-work.mjs";
+import { checkTailscale } from "./tailscale-status.mjs";
+
 const REQUIRED_TOOLS = [
   "reach_preflight", "read_file", "write_file", "exec_command",
   "reach_job_start", "reach_job_list", "reach_job_status", "reach_job_stop",
@@ -131,6 +134,13 @@ export async function doctorLinux(args = [], context = {}) {
         /[\0\r\n]/.test(settings.workspace) ||
         policy.version !== 2 || !["restricted", "full"].includes(policy.mode) ||
         !token || /[\0\r\n]/.test(token)) throw Error("Invalid local configuration");
+    if (settings.chatgptUrl !== undefined) {
+      const endpoint = workEndpoint(settings.chatgptUrl);
+      report.chatgptWork = {
+        ...workHandoff(endpoint), expectedNodeId: null, route: { status: "not_checked" },
+        tailscale: (context.checkTailscale ?? checkTailscale)(), tailscaleRequired: settings.requireTailscale === true,
+      };
+    }
     report.configuration = "pass";
     report.endpoint = "http://127.0.0.1:" + settings.port + "/mcp";
   } catch {
@@ -221,6 +231,20 @@ export async function doctorLinux(args = [], context = {}) {
         data.authentication?.requestAdmitted !== true || !report.effectiveAccess.modeAndExecutionMatch ||
         report.requiredTools.missing.length || report.desktopToolsExposed) {
       return failed("The running node does not match the expected Linux server profile, access policy or required tools.");
+    }
+    if (report.chatgptWork) {
+      const web = report.chatgptWork;
+      if (data.node?.stableIdentityVerified && /^node_[0-9a-f-]{36}$/.test(data.node.id)) web.expectedNodeId = data.node.id;
+      if (!web.expectedNodeId || !["oauth", "oauth_or_static_bearer"].includes(report.authenticationMode)) {
+        return failed("Check this installation's local node identity and OAuth configuration.");
+      }
+      web.route = await inspectWorkRoute(web.serverUrl, context.requestPublicJson ?? requestJson, timeoutMs);
+      if (web.route.status === "pending") {
+        return failed("Check that the approved HTTPS tunnel forwards this hostname to the local Reach port, then run the doctor again.");
+      }
+      if (web.tailscaleRequired && web.tailscale !== "running") {
+        report.warnings.push("The HTTPS route is ready. The Tailscale private recovery connection is pending.");
+      }
     }
     report.status = "pass";
     return report;

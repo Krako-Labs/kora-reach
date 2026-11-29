@@ -28,6 +28,7 @@ const CORE_TOOLS = [
   "remove_path",
   "replace_in_file",
   "run_script",
+  "stage_new_file",
   "stat_path",
   "terminate_process",
   "upload_file",
@@ -349,6 +350,9 @@ describe.sequential("all registered MCP tools", () => {
       recursive: false,
     })).toMatch(/ENOENT|no such file/i);
 
+    expect(await callError("stage_new_file", {
+      content: "invalid!", encoding: "base64",
+    })).toMatch(/invalid base64/i);
     const unicodeText = "A😀한글B";
     await callOk("write_file", {
       path: "text/nested/unicode.txt",

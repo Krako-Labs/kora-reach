@@ -12,6 +12,7 @@ vi.mock("node:child_process", async importOriginal => {
     const helper = cmd.includes("window-control") || args[0]?.includes("window-control");
     if (!helper) throw new Error("Unexpected subprocess in fixture");
     const mode = cmd.includes("window-control") ? args[0] : args[1];
+    if (mode === "discover") throw new Error("Native window discovery unavailable in fixture");
     if (mode === "observe") {
       native.observes++;
       return { stdout: JSON.stringify(native.locked ? {status:"session_locked"} : {status:"observed",matched:1,pid:4242}) };
@@ -182,4 +183,38 @@ macTest("a missing CDP download button stays eligible for repair without an AX a
   expect(native.observes).toBe(0);
   expect(native.presses).toBe(0);
   await expect(readFile(path.join(folder(id),"effect"))).rejects.toMatchObject({code:"ENOENT"});
+});
+
+macTest("keeps scoped tab discovery available when the native window helper fails", async () => {
+  const origin = "https://example.org";
+  const tab = { id: "tab-1", title: "QC export", origin, url: origin };
+  services.existingChrome = {
+    listTabs: async () => [
+      tab,
+      { ...tab, origin: "https://other.example" },
+      { ...tab, title: "Other task" },
+    ],
+  };
+  const listManaged = vi.spyOn(services.browser, "listTabs").mockRejectedValue(new Error("disconnected"));
+  const start = vi.spyOn(services.browser, "start");
+  const result = await call("control_discover", {
+    bundle: "com.google.Chrome", titleContains: "QC", origin,
+  });
+  expect(result).toMatchObject({
+    windows: [],
+    windowDiscovery: "native_window_discovery_unavailable",
+    tabDiscovery: "native_browser_automation_unavailable",
+    managed: "unavailable",
+    attached: [{ title: tab.title, origin }],
+  });
+  expect(listManaged).toHaveBeenCalledTimes(1);
+  expect(start).not.toHaveBeenCalled();
+  expect(native.presses).toBe(0);
+});
+
+macTest("keeps the window discovery error for a target with no browser route", async () => {
+  const listManaged = vi.spyOn(services.browser, "listTabs");
+  const result = await handlers.control_discover({ bundle: "org.example.QC", titleContains: "QC" });
+  expect(result.isError).toBe(true);
+  expect(listManaged).not.toHaveBeenCalled();
 });

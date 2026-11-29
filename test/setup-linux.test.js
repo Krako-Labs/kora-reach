@@ -33,6 +33,60 @@ async function fixture() {
   return { temporary, root, workspace, homeDirectory, state: path.join(homeDirectory, "state"), port: await freePort() };
 }
 
+test("pending Tailscale sign-in leaves the primary web setup available and can be resumed", async () => {
+  const f = await fixture();
+  try {
+    let prepares = 0;
+    const context = { platform: "linux", homeDirectory: f.homeDirectory, projectRoot: f.root,
+      checkTailscale: () => "missing", prepareTailscale: () => { prepares++; return { status: "needs_login", action: "Finish device sign-in" }; } };
+    const args = ["--chatgpt-url", "https://reach.example.com", "--with-tailscale", "--service", "none",
+      "--state-dir", f.state, "--port", String(f.port), "--no-install"];
+    const dry = await setupLinux([...args, "--dry-run"], context);
+    assert.equal(dry.chatgptWork.tailscaleRequired, true);
+    assert.equal(prepares, 0);
+    const setup = await setupLinux(args, context);
+    assert.equal(prepares, 1);
+    assert.equal(setup.chatgptWork.tailscaleAction, "Finish device sign-in");
+    assert.equal(setup.chatgptWork.tailscale, "needs_login");
+    assert.equal(setup.operation, "configured");
+    const savedKey = await readFile(setup.chatgptWork.approvalKeyFile);
+    const again = await setupLinux(args, { ...context, doctorContext: { checkTailscale: context.checkTailscale } });
+    assert.equal(prepares, 2);
+    assert.equal(again.operation, "existing_installation_checked");
+    assert.deepEqual(await readFile(setup.chatgptWork.approvalKeyFile), savedKey);
+  } finally { await rm(f.temporary, { recursive: true, force: true }); }
+});
+
+test("web setup prepares a repeatable OAuth launcher and keeps credentials separate from its handoff", async () => {
+  const f = await fixture();
+  const url = "https://reach.example.com/mcp";
+  const args = ["--chatgpt-url", url, "--state-dir", f.state, "--port", String(f.port), "--no-install", "--service", "none"];
+  try {
+    const context = { platform: "linux", homeDirectory: f.homeDirectory, projectRoot: f.root, checkTailscale: () => "missing" };
+    const info = await setupLinux(args, context);
+    assert.equal(info.chatgptWork.webVerified, false);
+    assert.equal(info.chatgptWork.tailscale, "missing");
+    assert.equal(info.chatgptWork.route.status, "not_checked");
+    assert.equal(parseLinuxSetupArgs(["--chatgpt-url", url]).service, "user");
+    const key = (await readFile(info.chatgptWork.approvalKeyFile, "utf8")).trim();
+    const bearer = (await readFile(path.join(f.state, "mcp-token"), "utf8")).trim();
+    assert.ok(key && key !== bearer);
+    assert.equal((await stat(info.chatgptWork.approvalKeyFile)).mode & 0o777, 0o600);
+    assert.ok(!JSON.stringify(info).includes(key));
+    const saved = JSON.parse(await readFile(path.join(f.state, "settings.json"), "utf8"));
+    assert.equal(saved.chatgptUrl, url);
+    const program = 'console.log(JSON.stringify({enabled:process.env.MCP_OAUTH_ENABLED,resource:process.env.MCP_OAUTH_RESOURCE,separate:process.env.MCP_OAUTH_APPROVAL_KEY!==process.env.MCP_AUTH_TOKEN}));';
+    await writeFile(path.join(f.root, "apps/reach-node/dist/src/server.js"), program);
+    const { stdout } = await promisify(execFile)("/bin/sh", [info.launcher], { timeout: 5000 });
+    assert.deepEqual(JSON.parse(stdout), { enabled: "true", resource: url, separate: true });
+    const repeat = await setupLinux(args, context);
+    assert.equal(repeat.operation, "existing_installation_checked");
+    assert.equal(repeat.diagnostic, "fail"); // The fixture has no running node.
+    assert.equal((await readFile(info.chatgptWork.approvalKeyFile, "utf8")).trim(), key);
+    await assert.rejects(setupLinux([...args.slice(0, 1), "https://other.example", ...args.slice(2)], context), /different or unrecorded/);
+  } finally { await rm(f.temporary, { recursive: true, force: true }); }
+});
+
 test("Linux options reject unknown flags, invalid ports and relative paths", () => {
   assert.throws(() => parseLinuxSetupArgs(["--unsafe"]), /Unknown option/);
   assert.throws(() => parseLinuxSetupArgs(["--port", "3208x"]), /integer/);

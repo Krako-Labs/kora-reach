@@ -112,7 +112,7 @@ export async function collectPreviewInputs(root, { withMail = false } = {}) {
   const fixed = [
     "package.json", "LICENSE", "NOTICE",
     "apps/reach-node/package.json", "apps/reach-node/package-lock.json", "apps/reach-node/LICENSE",
-    "scripts/setup-linux.mjs", "scripts/doctor-linux.mjs", "scripts/access-doctor.mjs",
+    "scripts/setup-linux.mjs", "scripts/doctor-linux.mjs", "scripts/access-doctor.mjs", "scripts/chatgpt-work.mjs", "scripts/tailscale-status.mjs", "scripts/tailscale-apt-source.py",
     "docs/LINUX_SETUP.md", "docs/CHATGPT_FIRST_MCP.md",
     ...(withMail ? ["apps/reach-mail/package.json", "apps/reach-mail/README.md",
       "apps/reach-mail/LICENSE", "apps/reach-mail/NOTICE", "docs/NAS_MAIL_INTEGRATION.md"] : []),
@@ -215,6 +215,7 @@ export function renderPreviewReadme({ withMail = false } = {}) {
   "",
   "Extract this archive to a permanent location. The launcher refers to that location.",
   "The archive includes compiled server code and production dependencies. Do not rebuild it during setup.",
+  "For ChatGPT Work on the web, start with [Connect Web Chat](docs/LINUX_SETUP.md#connect-web-chat). Reuse the remote custom MCP connection for this device. The commands below configure local-only access.",
   "",
   "~~~sh",
   "node scripts/setup-linux.mjs --no-install --dry-run",
