@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import subprocess
 from pathlib import Path
 import stat
 import sys
@@ -61,7 +63,12 @@ def create(root, proof):
         os.chmod(root / name, 0o640)
         os.utime(root / name, (fixed_time, fixed_time))
         files[name].update(mode=0o640, mtime=fixed_time)
-    expected = {"directories": names, "links": {"relative-link": "small/0000"}, "files": files}
+    directory_metadata = {}
+    for name in names:
+        os.chmod(root / name, 0o750)
+        os.utime(root / name, (fixed_time, fixed_time))
+        directory_metadata[name] = {"mode": 0o750, "mtime": fixed_time}
+    expected = {"directories": names, "directoryMetadata": directory_metadata, "links": {"relative-link": "small/0000"}, "files": files}
     with proof.open("x") as out:
         json.dump(expected, out, sort_keys=True, ensure_ascii=True)
     return {"entries": len(files)+len(names)+1, "logicalBytes": target+sum(
@@ -73,7 +80,9 @@ def create(root, proof):
 def verify(root, proof):
     expected = json.loads(proof.read_text())
     actual = {}
-    for directory, dirs, files in os.walk(root, followlinks=False, onerror=lambda exc: (_ for _ in ()).throw(exc)):
+    def fail(exc):
+        raise exc
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail):
         for name in dirs + files:
             p = Path(directory) / name
             actual[str(p.relative_to(root))] = p
@@ -81,7 +90,10 @@ def verify(root, proof):
     if promised != set(actual):
         raise ValueError(f"Inventory differs: missing={len(promised-set(actual))}, extra={len(set(actual)-promised)}")
     for name in expected["directories"]:
-        if not stat.S_ISDIR(actual[name].lstat().st_mode):
+        info = actual[name].lstat()
+        metadata = expected.get("directoryMetadata", {}).get(name)
+        if not stat.S_ISDIR(info.st_mode) or (metadata and (
+                stat.S_IMODE(info.st_mode) != metadata["mode"] or info.st_mtime_ns // 10**9 != metadata["mtime"])):
             raise ValueError(f"Directory mismatch: {name}")
     for name, link in expected["links"].items():
         if os.readlink(actual[name]) != link:
@@ -106,14 +118,74 @@ def verify(root, proof):
                                   if "hardlink_to" not in info)}
 
 
+def audit_ext4(image, proof):
+    # Test-only reader for deterministic fixture names. debugfs opens the filesystem read-only.
+    expected = json.loads(proof.read_text())
+    wanted = set(expected["files"]) | set(expected["directories"]) | set(expected["links"])
+    if any(any(ord(c) < 32 or c in '"\\' for c in name) for name in wanted):
+        raise ValueError("Unsupported synthetic fixture name.")
+    def debug(command):
+        return subprocess.check_output(["debugfs", "-R", command, str(image)], stderr=subprocess.DEVNULL, text=True)
+    records = {}
+    for directory in ["", *expected["directories"]]:
+        for line in debug(f'ls -p "/{directory}"').splitlines():
+            parts = line.split("/")
+            if len(parts) < 7:
+                continue
+            inode, mode, name, size = parts[1], parts[2], parts[5], parts[6]
+            key = f"{directory}/{name}" if directory else name
+            if name in (".", "..") or (key == "lost+found" and key not in wanted):
+                continue
+            records[key] = {"inode": int(inode), "mode": int(mode, 8), "size": int(size or 0)}
+    if set(records) != wanted:
+        raise ValueError("Independent filesystem image inventory differs.")
+    verified_bytes = 0
+    for name, entry in expected["files"].items():
+        actual = records[name]
+        if not stat.S_ISREG(actual["mode"]) or actual["size"] != entry["size"]:
+            raise ValueError("Independent filesystem file type or size mismatch.")
+        if "hardlink_to" in entry and actual["inode"] != records[entry["hardlink_to"]]["inode"]:
+            raise ValueError("Independent filesystem hard link mismatch.")
+        if "mode" in entry and stat.S_IMODE(actual["mode"]) != entry["mode"]:
+            raise ValueError("Independent filesystem mode mismatch.")
+        if "mtime" in entry:
+            times = re.search(r"mtime: 0x([0-9a-f]+)", debug(f'stat "/{name}"'))
+            if not times or int(times[1], 16) != entry["mtime"]:
+                raise ValueError("Independent filesystem mtime mismatch.")
+        h = hashlib.sha256()
+        length = 0
+        with subprocess.Popen(["debugfs", "-R", f'cat "/{name}"', str(image)],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as reader:
+            for block in iter(lambda: reader.stdout.read(4 * 1024**2), b""):
+                length += len(block)
+                h.update(block)
+            if reader.wait() or h.hexdigest() != entry["sha256"] or length != entry["size"]:
+                raise ValueError("Independent filesystem content mismatch.")
+        verified_bytes += length
+    for name, target in expected["links"].items():
+        if not stat.S_ISLNK(records[name]["mode"]) or f'Fast link dest: "{target}"' not in debug(f'stat "/{name}"'):
+            raise ValueError("Independent filesystem symbolic link mismatch.")
+    for name in expected["directories"]:
+        if not stat.S_ISDIR(records[name]["mode"]):
+            raise ValueError("Independent filesystem directory type mismatch.")
+        md = expected.get("directoryMetadata", {}).get(name)
+        if md:
+            times = re.search(r"mtime: 0x([0-9a-f]+)", debug(f'stat "/{name}"'))
+            if stat.S_IMODE(records[name]["mode"]) != md["mode"] or not times or int(times[1], 16) != md["mtime"]:
+                raise ValueError("Independent filesystem directory metadata mismatch.")
+    return {"verifiedEntries": len(records), "files": len(expected["files"]), "logicalBytes": verified_bytes,
+            "imageAllocatedBytes": image.stat().st_blocks * 512, "mismatches": 0}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("sparse100", "audit"))
+    parser.add_argument("action", choices=("sparse100", "audit", "audit-ext4"))
     parser.add_argument("tree", type=Path)
     parser.add_argument("proof", type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps((create if args.action == "sparse100" else verify)(args.tree, args.proof)))
+        actions = {"sparse100": create, "audit": verify, "audit-ext4": audit_ext4}
+        print(json.dumps(actions[args.action](args.tree, args.proof)))
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)

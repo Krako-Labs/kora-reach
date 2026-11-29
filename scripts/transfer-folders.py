@@ -23,6 +23,7 @@ import uuid
 
 MAX_MANIFEST_BYTES = 64 * 1024 ** 2
 MAX_CONTROL_BYTES = 64 * 1024
+ZERO_CHUNK = bytes(1024 * 1024)
 
 
 class TransferError(Exception):
@@ -164,7 +165,7 @@ def flush_destination(fd):
         raise TransferError("durability_unavailable", "The destination could not flush the verified contents.") from exc
 
 
-def inventory(root, *, durable=False):
+def inventory(root, *, durable=False, storage=None):
     entries = []
     hardlinks = {}
     synced_links = set()
@@ -196,8 +197,13 @@ def inventory(root, *, durable=False):
                     if not stat.S_ISREG(opened.st_mode) or identity(before) != identity(opened):
                         raise TransferError("source_changed", "An entry changed before it could be read.")
                     sha = hashlib.sha256()
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    nonzero_bytes = 0
+                    for chunk in iter(lambda: stream.read(len(ZERO_CHUNK)), b""):
                         sha.update(chunk)
+                        if storage is not None and chunk != ZERO_CHUNK[:len(chunk)]:
+                            nonzero_bytes += len(chunk)
+                    if storage is not None:
+                        storage[key] = nonzero_bytes
                     after = os.fstat(file_fd)
                     if (before.st_size, before.st_ctime_ns) != (after.st_size, after.st_ctime_ns):
                         raise TransferError("source_changed", "An entry changed while being read.")
@@ -264,11 +270,11 @@ def read_manifest(root, job):
     return manifest
 
 
-def verify(root, job):
+def verify(root, job, *, storage=None):
     if job.get("status") != "verified":
         raise TransferError("incomplete_job", "Resume this job to finish the transfer and verify its contents.")
     manifest = read_manifest(root, job)
-    compare(manifest, inventory(root / "data"), "destination_changed")
+    compare(manifest, inventory(root / "data", storage=storage), "destination_changed")
     return manifest
 
 
@@ -321,24 +327,34 @@ def run_rsync(executable, source, root, bandwidth, lock_fd):
     return metrics
 
 
-def supports_sparse(destination):
-    with tempfile.TemporaryFile(dir=destination) as probe:
-        probe.seek(1024 * 1024)
-        probe.write(b"x")
-        probe.flush()
-        return os.fstat(probe.fileno()).st_blocks * 512 < 1024 * 1024
+def sparse_allocation_ratio(destination):
+    # Native seek support does not establish how rsync writes holes on this filesystem.
+    # Probe the actual writer used by the job. A ratio of one reserves the whole logical size.
+    with tempfile.TemporaryDirectory(dir=destination) as temporary:
+        source = Path(temporary) / "probe"
+        copied = Path(temporary) / "copy"
+        with source.open("xb") as probe:
+            probe.write(b"k")
+            probe.seek(16 * 1024**2 - 1)
+            probe.write(b"k")
+        proc = subprocess.run([rsync_binary(), "--sparse", "--no-whole-file", "--checksum",
+                               "--", str(source), str(copied)], capture_output=True)
+        if proc.returncode:
+            return 1.0
+        info = copied.stat()
+        allocated = info.st_blocks * 512
+        if allocated <= 64 * 1024:
+            return 0.0
+        return min(1.0, 2 * allocated / info.st_size)
 
 
-def bytes_needed(source, sparse, manifest):
-    # A sparse-capable target can store holes without reserving the entire logical file.
+def bytes_needed(manifest, storage, hole_ratio):
     total = 0
     for entry in manifest:
         if entry["kind"] == "file" and "hardlink_to" not in entry:
-            size = entry["size"]
-            if sparse:
-                allocated = (source / entry["path"]).lstat().st_blocks * 512
-                size = min(size, allocated)
-            total += size
+            logical = entry["size"]
+            contents = storage[entry["path"]]
+            total += contents + int((logical - contents) * hole_ratio)
     return total
 
 
@@ -356,7 +372,8 @@ def copy(source, root, bandwidth, *, parent_manifest=None, parent_id=None):
             job = read_job(root)
             if job["source"] != source_id or job["kind"] != kind or job["parentJob"] != parent_id:
                 raise TransferError("source_identity_changed", "Use the original source, job and restore roots.")
-        current = inventory(source)
+        storage = {} if job["status"] == "planning" else None
+        current = inventory(source, storage=storage)
         if parent_manifest is not None:
             compare(parent_manifest, current, "backup_changed")
         if job.get("manifestSha256"):
@@ -376,7 +393,7 @@ def copy(source, root, bandwidth, *, parent_manifest=None, parent_id=None):
             directory.mkdir(mode=0o700, exist_ok=True)
             checked_directory(directory)
         if job["status"] == "planning":
-            if shutil.disk_usage(root).free < bytes_needed(source, supports_sparse(root / "scratch"), manifest):
+            if shutil.disk_usage(root).free < bytes_needed(manifest, storage, sparse_allocation_ratio(root / "scratch")):
                 raise TransferError("insufficient_space", "The destination lacks space for the planned copy.")
         resumed = job["status"] == "copying"
         job.update(status="copying", lastStartedAt=timestamp())

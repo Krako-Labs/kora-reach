@@ -165,7 +165,7 @@ test('a transient rsync error automatically recovers; permanent permission refus
   const counter = path.join(root, 'attempts');
   await writeFile(launcher, [
     '#!/bin/sh',
-    'if [ "$1" = "--version" ]; then exec "$TEST_REAL_RSYNC" "$@"; fi',
+    'if [ "$1" = "--version" ] || [ "$1" = "--sparse" ]; then exec "$TEST_REAL_RSYNC" "$@"; fi',
     'echo attempt >> "$TEST_COUNT"',
     'if [ "$TEST_FAULT" = "permission" ]; then echo "Permission denied" >&2; exit 23; fi',
     'if [ "$(wc -l < "$TEST_COUNT")" -eq 1 ]; then echo "Connection timed out" >&2; exit 30; fi',
@@ -221,4 +221,27 @@ test('an unavailable destination flush leaves the job incomplete and safely resu
   assert.equal(fault.status, 0, fault.stderr);
   assert.equal(run('verify', job).error.code, 'incomplete_job');
   assert.equal(run('copy', source, job).status, 'verified');
+});
+
+test('space estimates use verified logical content and the destination rsync writer', { skip }, async (t) => {
+  const { root, source } = await fixture(t);
+  const input = path.join(source, 'zeroed');
+  const size = 16 * 1024 * 1024;
+  const data = Buffer.alloc(size);
+  data[0] = 1;
+  data[size - 1] = 1;
+  await writeFile(input, data);
+  const code = [
+    'import importlib.util,json,pathlib,sys',
+    'spec=importlib.util.spec_from_file_location("folders",sys.argv[1]); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)',
+    'storage={}; entries=m.inventory(pathlib.Path(sys.argv[2]),storage=storage)',
+    'ratio=m.sparse_allocation_ratio(pathlib.Path(sys.argv[3]))',
+    'print(json.dumps([m.bytes_needed(entries,storage,0),m.bytes_needed(entries,storage,1),ratio]))',
+  ].join('\n');
+  const result = spawnSync('python3', ['-B', '-c', code, script, source, root], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const [sparse, full, ratio] = JSON.parse(result.stdout);
+  assert.equal(sparse, 2 * 1024 * 1024);
+  assert.equal(full, size);
+  assert.ok(ratio >= 0 && ratio <= 1);
 });

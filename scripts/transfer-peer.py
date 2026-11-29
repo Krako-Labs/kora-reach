@@ -87,7 +87,7 @@ def prepare(args):
             config.write("\n".join(settings) + "\n")
             config.flush()
             folders.flush_destination(config.fileno())
-        job.update(receiverPrepared=True, sparseCapable=folders.supports_sparse(root))
+        job.update(receiverPrepared=True, sparseHoleRatio=folders.sparse_allocation_ratio(root))
         folders.save(root / "job.json", job)
         return profile
 
@@ -101,7 +101,7 @@ def receiver(action, reservation):
             raise Error("invalid_peer", "The receiver does not match its original job.")
         if action == "status":
             return {"id": reservation, "status": job["status"], "manifestSha256": job["manifestSha256"],
-                    "availableBytes": shutil.disk_usage(HERE).free, "sparseCapable": job.get("sparseCapable", False),
+                    "availableBytes": shutil.disk_usage(HERE).free, "sparseHoleRatio": job.get("sparseHoleRatio", 1.0),
                     "empty": not any((HERE / "incoming").iterdir())}
         if action == "serve":
             if job["status"] != "receiving":
@@ -216,7 +216,8 @@ def send(args):
     root = folders.job_path(args.job)
     with folders.locked(root, shared=True):
         job = folders.read_job(root)
-        manifest = folders.verify(root, job)
+        storage = {}
+        manifest = folders.verify(root, job, storage=storage)
         source_digest = folders.digest(manifest)
         stats = {}
         for attempt in range(1, 4):
@@ -238,7 +239,7 @@ def send(args):
                     raise Error("scope_mismatch", "SSH reached a different receiver.")
                 if state["status"] == "receiving":
                     if state.get("empty") and state["availableBytes"] < folders.bytes_needed(
-                            root / "data", state["sparseCapable"], manifest):
+                            manifest, storage, state.get("sparseHoleRatio", 1.0)):
                         raise Error("insufficient_space", "The receiver lacks space for the planned transfer.")
                     # --rsync-path is a fixed product entry point. Its only argument is the reservation ID.
                     server = shlex.join([*entry, "serve", profile["id"]])
