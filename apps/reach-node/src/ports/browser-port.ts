@@ -1,5 +1,5 @@
 export interface BrowserTab { id: string; title: string; url: string; origin: string; }
-export interface BrowserElement { ref: string; role: string; name: string; tag: string; description?: string; }
+export interface BrowserElement { ref: string; role: string; name: string; tag: string; description?: string; filePicker?: true; }
 export interface BrowserSnapshot { tabId: string; generation: number; origin: string; elements: BrowserElement[]; truncated: boolean; }
 export interface BrowserStatus { running: boolean; connected: boolean; managed: boolean; profileDirectory?: string; tabs: number; }
 
@@ -12,6 +12,7 @@ export interface BrowserPort {
   listTabs(): Promise<BrowserTab[]>;
   getTab(tabId: string): Promise<BrowserTab>;
   snapshot(tabId: string, maxElements: number): Promise<BrowserSnapshot>;
+  checkSelection(tabId: string, ref: string, expectedValue: string, expectedOrigin?: string, expectedDocumentUrl?: string): Promise<Record<string, unknown>>;
   captureDownload?(tabId: string, ref: string, origin: string, destination: string, sha256?: string, containsText?:string, guard?: {title:string;name:string}): Promise<void>;
   screenshot(tabId: string): Promise<{ data: string; mimeType: "image/png" }>;
   navigate(tabId: string, url: string, expectedOrigin?: string): Promise<BrowserTab>;

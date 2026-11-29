@@ -81,6 +81,16 @@ Required E2E gates before calling this feature production-ready:
 4. Verify UI frame polling and stop/start on a Mac with an active GUI display.
 5. Run a durable job, disconnect the UI and resume reading the result.
 
+## Repeated browser upload prompts
+
+A Chrome card titled **Upload browser files** asks about sending a file to the displayed website. A change to a field on an existing draft can often finish by inspecting the field, editing it, and checking the saved value. Prepare or attach files only when the requested task calls for an upload.
+
+For an upload, keep the original browser, signed-in account, draft, and file set. When a prompt is open, wait for that request. After losing a response, inspect the attachments or receipt for that exact draft before starting another transfer. Opening a file picker, seeing a filename in an input, or approving a prompt does not establish that the server received the files. A final submission is a separate action.
+
+Reach desktop clients can call `browser_check_selection` to compare a form’s current option with the requested value on an exact draft URL. For an explicitly requested file upload, `browser_upload_status` reads the private checkpoint for the same browser session, account, destination and file fingerprints. If a host request is already visible or its outcome is uncertain, record it as pending with `browser_upload_handoff`. Concurrent attempts or a service restart can then reuse that checkpoint. The browser host still owns its approval dialog. Once the site confirms the matching attachment, continue the task using that evidence.
+
+In the ChatGPT desktop app, **Settings → Browser → Agent permissions** lists website exceptions for **Upload**. **Allow once** applies to one request. If you chose **Always allow** and see the request again, check the saved Upload rule for the exact website in the client showing the card. The workspace can restrict saved permissions. A single screenshot cannot establish what the client previously saved. [ChatGPT browser settings](https://learn.chatgpt.com/docs/app/settings)
+
 ## Claude
 
 Claude custom remote connectors can use the same authenticated MCP endpoint,

@@ -9,6 +9,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { verifiedOAuthUploadScope } from "../src/auth.js";
+import { ReachOAuthProvider } from "../src/oauth.js";
 import { loadConfig, type AppConfig } from "../src/config.js";
 import { startHttpServer, type RunningHttpServer } from "../src/http-server.js";
 import { createServices } from "../src/mcp-server.js";
@@ -278,7 +280,11 @@ describe("OAuth 2.1 MCP authorization", () => {
         method: "oauth", principalKind: "oauth_client", principalVerified: true, humanUserVerified: false,
         scopesVerified: true, checkedScope: "mcp:tools", expiresAtUnixSeconds: expect.any(Number),
       } });
-      for (const sensitive of [tokens.access_token, tokens.refresh_token, registered.client_id]) {
+      const verified = await new ReachOAuthProvider(config).verifyAccessToken(tokens.access_token);
+      const checkpointScope = verified[verifiedOAuthUploadScope];
+      expect(checkpointScope).toMatch(/^[0-9a-f]{64}$/);
+      expect(JSON.stringify(tokens)).not.toContain(checkpointScope!);
+      for (const sensitive of [tokens.access_token, tokens.refresh_token, registered.client_id, checkpointScope!, "uploadCheckpointScope"]) {
         expect(JSON.stringify(report)).not.toContain(sensitive);
       }
     } finally {

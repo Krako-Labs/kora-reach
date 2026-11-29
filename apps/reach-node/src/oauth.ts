@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -14,7 +14,6 @@ import type {
   AuthorizationParams,
   OAuthServerProvider,
 } from "@modelcontextprotocol/sdk/server/auth/provider.js";
-import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type {
   OAuthClientInformationFull,
   OAuthTokenRevocationRequest,
@@ -23,7 +22,7 @@ import type {
 import type { Request, Response } from "express";
 
 import { boundedStorage, logOAuthStage, OAuthStorageUnavailable } from "./oauth-storage.js";
-import { tokensEqual } from "./auth.js";
+import { tokensEqual, verifiedOAuthUploadScope, type ReachAuthInfo } from "./auth.js";
 import { reachCapabilityProfile, type AppConfig } from "./config.js";
 import type { WorkspacePolicy } from "./workspace-policy.js";
 
@@ -758,17 +757,25 @@ export class ReachOAuthProvider implements OAuthServerProvider {
     return result.tokens;
   }
 
-  async verifyAccessToken(token: string): Promise<AuthInfo> {
+  async verifyAccessToken(token: string): Promise<ReachAuthInfo> {
     const stored = await this.clientsStore.getAccessToken(token);
     if (!stored || stored.resource !== this.resourceUrl.href) {
       throw new InvalidGrantError("Invalid or expired access token");
     }
+    // Refresh rotates access tokens but preserves the original grant. Legacy
+    // access tokens without a grant ID can still use ordinary authenticated tools.
+    const checkpointScope = stored.grantId && stored.clientId
+      ? createHmac("sha256", stored.grantId).update(JSON.stringify([
+          "kora-reach/upload-checkpoint/v1/oauth", stored.clientId, stored.resource, [...stored.scopes].sort(),
+        ])).digest("hex")
+      : undefined;
     return {
       token,
       clientId: stored.clientId,
       scopes: stored.scopes,
       expiresAt: Math.floor(stored.expiresAt / 1000),
       resource: new URL(stored.resource),
+      [verifiedOAuthUploadScope]: checkpointScope,
     };
   }
 

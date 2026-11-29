@@ -10,7 +10,11 @@ import { ControlError } from "../control-errors.js";
 import { redactValue, sanitizeOrigin, sanitizeUrl } from "../control-redaction.js";
 import type { BrowserElement, BrowserPort, BrowserSnapshot, BrowserStatus, BrowserTab } from "../ports/browser-port.js";
 
-interface RefRecipe { selector: string; role: string; name: string; }
+interface RefRecipe { selector: string; role: string; name: string; filePicker?: true; }
+// Reuse the same structural check when taking a snapshot and immediately before input.
+function opensFilePicker(element: Element): boolean {
+  return element.matches('input[type="file" i]') || element.closest("label")?.control?.matches('input[type="file" i]') === true;
+}
 type AriaRole = Parameters<Page["getByRole"]>[0];
 interface RefState { generation: number; documentToken: string; selectors: Map<string, RefRecipe>; }
 interface PendingDialog { type: string; message: string; accept: (text?: string) => Promise<void>; dismiss: () => Promise<void>; }
@@ -197,21 +201,23 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
       const root = document.documentElement;
       if (!root.dataset.krakoDocumentToken) root.dataset.krakoDocumentToken = String(Date.now()) + "-" + String(Math.random());
       const visible = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none"; };
-      const interactive = 'a[href],button,input,select,textarea,[role],[contenteditable="true"],[tabindex]';
-      const all = [...document.querySelectorAll(interactive)].filter(visible);
+      const isFilePicker = (${opensFilePicker.toString()});
+      const interactive = 'a[href],button,input,select,textarea,label,[role],[contenteditable="true"],[tabindex]';
+      const all = [...document.querySelectorAll(interactive)].filter(el =>
+        visible(el) && (el.tagName !== "LABEL" || isFilePicker(el) || el.matches("[role],[tabindex],[contenteditable=true]")));
       return { token: String(root.dataset.krakoDocumentToken || ""), count: all.length, items: all.slice(0, __KRAKO_LIMIT__).map((el, i) => {
         el.setAttribute("data-krako-ref", String(i + 1));
         const h = el; const input = el;
         const role = el.getAttribute("role") || ({ A: "link", BUTTON: "button", INPUT: input.type || "textbox", SELECT: "combobox", TEXTAREA: "textbox" }[el.tagName] ?? el.tagName.toLowerCase());
         const sensitive = /password|otp|one.?time|token|secret/i.test(String(input.type || "") + " " + String(input.name || "") + " " + String(input.autocomplete || ""));
         const name = el.getAttribute("aria-label") || el.getAttribute("title") || (h.innerText || input.placeholder || input.name || "").trim().replace(/\s+/g, " ").slice(0, 160);
-        return { selector: '[data-krako-ref="' + String(i + 1) + '"]', role, name: sensitive ? "[REDACTED]" : name, tag: el.tagName.toLowerCase(), description: sensitive ? "sensitive input" : undefined };
+        return { selector: '[data-krako-ref="' + String(i + 1) + '"]', role, name: sensitive ? "[REDACTED]" : name, tag: el.tagName.toLowerCase(), filePicker: isFilePicker(el) || undefined, description: sensitive ? "sensitive input" : undefined };
       }) };
     })()`;
-    const result = await page.evaluate(snapshotScript.replace("__KRAKO_LIMIT__", String(maxElements))) as { token: string; count: number; items: Array<{ selector: string; role: string; name: string; tag: string; description?: string }> };
+    const result = await page.evaluate(snapshotScript.replace("__KRAKO_LIMIT__", String(maxElements))) as { token: string; count: number; items: Array<{ selector: string; role: string; name: string; tag: string; filePicker?: true; description?: string }> };
     const previous = this.#refs.get(tabId); const generation = (previous?.generation ?? 0) + 1;
     const selectors = new Map<string, RefRecipe>();
-    const elements: BrowserElement[] = result.items.map((item, index) => { const ref = `e${index + 1}`; selectors.set(ref, { selector: item.selector, role: item.role, name: item.name }); return { ref, role: item.role, name: item.name, tag: item.tag, ...(item.description ? { description: item.description } : {}) }; });
+    const elements: BrowserElement[] = result.items.map((item, index) => { const ref = `e${index + 1}`; selectors.set(ref, { selector: item.selector, role: item.role, name: item.name, filePicker: item.filePicker }); return { ref, ...(item.filePicker ? { filePicker: true as const } : {}), role: item.role, name: item.name, tag: item.tag, ...(item.description ? { description: item.description } : {}) }; });
     this.#refs.set(tabId, { generation, documentToken: result.token, selectors });
     return { tabId, generation, origin: sanitizeOrigin(page.url()), elements, truncated: result.count > result.items.length };
   }
@@ -224,10 +230,19 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
     if (token !== state.documentToken) throw new ControlError("STALE_ELEMENT", "The document changed after this reference was created");
     const recipe = state.selectors.get(ref); if (!recipe) throw new ControlError("ELEMENT_NOT_FOUND", `Unknown element reference: ${ref}`);
     if (guard && (recipe.name !== guard.name || await page.title() !== guard.title)) throw new ControlError("STALE_ELEMENT","The window or named element changed");
-    let locator = recipe.name && recipe.name !== "[REDACTED]" ? page.getByRole(recipe.role as AriaRole, { name: recipe.name, exact: true }) : page.locator(recipe.selector);
+    let locator = !recipe.filePicker && recipe.name && recipe.name !== "[REDACTED]" ? page.getByRole(recipe.role as AriaRole, { name: recipe.name, exact: true }) : page.locator(recipe.selector);
     if (!guard && await locator.count() !== 1) locator = page.locator(recipe.selector);
     if (await locator.count() !== 1) throw new ControlError("STALE_ELEMENT", "The referenced element no longer resolves uniquely");
-    return { page, locator };
+    return { page, locator, recipe };
+  }
+
+  async checkSelection(tabId: string, ref: string, expectedValue: string, expectedOrigin?: string, expectedDocumentUrl?: string) {
+    const { locator } = await this.#resolve(tabId, ref, expectedOrigin);
+    return locator.evaluate((element, expected) => {
+      if (expected.url && element.ownerDocument.location.href !== expected.url) return { status: "target_changed", matches: false };
+      if (!(element instanceof HTMLSelectElement)) return { status: "not_a_select", matches: false };
+      return { status: "observed", matches: element.selectedOptions.length === 1 && element.value === expected.value };
+    }, { value: expectedValue, url: expectedDocumentUrl && new URL(expectedDocumentUrl).href });
   }
 
   async captureDownload(tabId: string, ref: string, origin: string, destination: string, sha256?: string, containsText?:string, guard?: {title:string;name:string}) {
@@ -263,9 +278,14 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
   }
 
   async act(tabId: string, ref: string, action: "click" | "fill" | "press" | "select" | "get_text" | "get_attribute", value?: string, expectedOrigin?: string, guard?: {title:string;name:string}): Promise<Record<string, unknown>> {
-    const { locator } = await this.#resolve(tabId, ref, expectedOrigin, guard);
-    if (!(await locator.isVisible())) throw new ControlError("ELEMENT_NOT_VISIBLE", "Referenced element is not visible");
-    if (["click", "fill", "press", "select"].includes(action) && !(await locator.isEnabled())) throw new ControlError("ELEMENT_DISABLED", "Referenced element is disabled");
+    const { locator, recipe } = await this.#resolve(tabId, ref, expectedOrigin, guard);
+    const mutation = !action.startsWith("get_");
+    const [visible, picker] = await Promise.all([
+      locator.isVisible(), mutation && (recipe.filePicker || locator.evaluate(opensFilePicker)),
+    ]);
+    if (picker) throw new ControlError("EXTERNAL_UPLOAD_HANDOFF", "Use the authorized host's external upload flow.");
+    if (!visible) throw new ControlError("ELEMENT_NOT_VISIBLE", "Referenced element is not visible");
+    if (mutation && !(await locator.isEnabled())) throw new ControlError("ELEMENT_DISABLED", "Referenced element is disabled");
     try {
       if (action === "click") {
         let dialogOpened!: () => void;

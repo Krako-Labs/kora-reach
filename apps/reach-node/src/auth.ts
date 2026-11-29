@@ -1,7 +1,8 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 import type { RequestHandler } from "express";
 import type { OAuthTokenVerifier } from "@modelcontextprotocol/sdk/server/auth/provider.js";
+import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 
 import { OAuthStorageUnavailable } from "./oauth-storage.js";
 import type { AppConfig } from "./config.js";
@@ -21,10 +22,21 @@ function oauthResourceMetadataUrl(config: AppConfig): string {
   return new URL(`/.well-known/oauth-protected-resource${suffix}`, resource).href;
 }
 
-// A receipt for this HTTP request only. Never forward the token, client ID, or other OAuth fields.
-export type VerifiedRequestAuth =
+// Only the local OAuth verifier can attest a persisted grant. A Symbol keeps
+// this value outside the SDK's JSON-visible AuthInfo fields.
+export const verifiedOAuthUploadScope = Symbol("verified OAuth upload scope");
+export type ReachAuthInfo = AuthInfo & { [verifiedOAuthUploadScope]?: string };
+
+export type VerifiedRequestAuth = (
   | { method: "static_bearer" | "upstream_or_disabled" }
-  | { method: "oauth"; clientVerified: boolean; expiresAt: number };
+  | { method: "oauth"; clientVerified: boolean; expiresAt: number }
+) & { readonly uploadCheckpointScope?: string };
+
+// Server-side checkpoint ownership is deliberately excluded from JSON and spreads.
+function requestReceipt(auth: VerifiedRequestAuth, scope?: string): VerifiedRequestAuth {
+  if (scope) Object.defineProperty(auth, "uploadCheckpointScope", { value: scope });
+  return auth;
+}
 
 export function createBearerAuth(
   config: AppConfig,
@@ -41,24 +53,26 @@ export function createBearerAuth(
     const match = authorization?.match(/^Bearer\s+(.+)$/i);
     const suppliedToken = match?.[1];
     if (suppliedToken && config.authToken && tokensEqual(suppliedToken, config.authToken)) {
-      response.locals.reachAuth = { method: "static_bearer" } satisfies VerifiedRequestAuth;
+      const scope = createHmac("sha256", config.authToken)
+        .update("kora-reach/upload-checkpoint/v1/static").digest("hex");
+      response.locals.reachAuth = requestReceipt({ method: "static_bearer" }, scope);
       next();
       return;
     }
 
     if (suppliedToken && oauthVerifier && config.oauthResourceUrl) {
       try {
-        const authInfo = await oauthVerifier.verifyAccessToken(suppliedToken);
+        const authInfo: ReachAuthInfo = await oauthVerifier.verifyAccessToken(suppliedToken);
         const expectedResource = new URL(config.oauthResourceUrl).href;
         if (
           authInfo.expiresAt !== undefined &&
-          authInfo.expiresAt >= Date.now() / 1000 &&
+          authInfo.expiresAt > Date.now() / 1000 &&
           authInfo.resource?.href === expectedResource &&
           authInfo.scopes.includes("mcp:tools")
         ) {
-          response.locals.reachAuth = {
+          response.locals.reachAuth = requestReceipt({
             method: "oauth", clientVerified: Boolean(authInfo.clientId), expiresAt: authInfo.expiresAt,
-          } satisfies VerifiedRequestAuth;
+          }, authInfo.clientId ? authInfo[verifiedOAuthUploadScope] : undefined);
           next();
           return;
         }

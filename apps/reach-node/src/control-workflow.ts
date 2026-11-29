@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
-import { mkdir, mkdtemp, open, lstat, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, open, lstat, readdir, readFile, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,7 @@ import type { McpServices } from "./mcp-server.js";
 import type { AppConfig } from "./config.js";
 import { atomicJson, durableExclusiveClaim, durableLink, syncDirectory } from "./reach-durability.js";
 import { FileEvidence } from "./file-evidence.js";
+import { ControlError, externalUploadHandoff } from "./control-errors.js";
 import { locateKoraCli } from "./kora-tools.js";
 import { errorResult, imageResult, runAuditedTool } from "./tool-result.js";
 
@@ -214,7 +215,7 @@ export function registerControlWorkflow(
       }),
   );
 
-  async function inspectDOM(t: Target, name: string, attempts: string[]): Promise<Inspection | undefined> {
+  async function inspectDOM(t: Target, name: string, attempts: string[], guardFilePicker = false): Promise<Inspection | undefined> {
     const dom = t.session === "managed" ? browser : t.bundle === "com.google.Chrome" ? services.existingChrome : undefined;
     if (!dom) return;
     try {
@@ -229,6 +230,8 @@ export function registerControlWorkflow(
             snapshot.elements.filter(e => e.name === t.accountControl).length !== 1))
           return { status: "account_unverified" };
         const hits = snapshot.elements.filter(e => e.name === name);
+        // A known file input or associated label must not fall back to a native/visual click.
+        if (guardFilePicker && hits.some(element => element.filePicker)) return { status: externalUploadHandoff.status };
         if (hits.length > 1) return { status: "ambiguous_control" };
         if (snapshot.truncated) { attempts.push("cdp_incomplete"); return; }
         if (!hits.length) { attempts.push("cdp_control_missing"); return; }
@@ -246,7 +249,7 @@ export function registerControlWorkflow(
   async function inspect(t: Target, name: string, allowSelection: boolean, skipDOM = false, requireCDP = false): Promise<Inspection> {
     const attempts: string[] = [];
     if (!skipDOM) {
-      const result = await inspectDOM(t, name, attempts);
+      const result = await inspectDOM(t, name, attempts, allowSelection);
       if (result) return result;
     }
     // Only CDP can bind a download to the authorized destination.
@@ -358,9 +361,18 @@ export function registerControlWorkflow(
   async function claim(id: string, key: string) {
     return durableExclusiveClaim(path.join(dir(id), key));
   }
+  async function hasUploadHandoff(id: string) {
+    try { await lstat(path.join(dir(id), "external-upload-handoff")); return true; }
+    catch (error) { if (codeIs(error, "ENOENT")) return false; throw error; }
+  }
+  async function recordUploadHandoff(id: string) {
+    // Move our exclusive pre-dispatch claim atomically. Maintenance then sees no
+    // outstanding effect and a resumed UI job still sees the durable handoff.
+    await rename(path.join(dir(id), "effect"), path.join(dir(id), "external-upload-handoff"));
+    await syncDirectory(dir(id));
+  }
   async function readStatus(id: string) {
     const p = await load(id);
-    const evidence = await verified(p);
     let last = { status: "planned" };
     try {
       last = JSON.parse(await readFile(path.join(dir(id), "last.json"), "utf8"));
@@ -369,11 +381,13 @@ export function registerControlWorkflow(
     }
     let dispatched = false;
     try {
-      await readFile(path.join(dir(id), "effect"));
+      await lstat(path.join(dir(id), "effect"));
       dispatched = true;
     } catch (e) {
       if (!codeIs(e, "ENOENT")) throw e;
     }
+    const uploadHandoff = await hasUploadHandoff(id);
+    const evidence = !uploadHandoff && await verified(p);
     return {
       jobId: id,
       target: p.target,
@@ -383,6 +397,7 @@ export function registerControlWorkflow(
       repair: await repairState(id),
       sessionWait: await sessionWait(id),
       status: evidence ? "verified" : dispatched ? "outcome_unverified" : last.status,
+      ...(uploadHandoff ? externalUploadHandoff : {}),
     };
   }
 
@@ -464,7 +479,7 @@ export function registerControlWorkflow(
     files.policy?.execution();
     const p = await load(jobId);
     const before = await readStatus(jobId);
-    if (before.evidence || before.status === "outcome_unverified") return before;
+    if (before.evidence || before.status === "outcome_unverified" || before.status === externalUploadHandoff.status) return before;
     if (p.verify.kind === "file" && p.captureDownload) {
       try {
         await lstat(files.resolve(p.verify.path, undefined, true));
@@ -485,6 +500,13 @@ export function registerControlWorkflow(
       return { jobId, status: "capture_route_unavailable", next: "CDP download capture is required; no action dispatched." };
     }
     const route = await inspect(p.target, p.button, true, skipDOM, p.captureDownload);
+    if (route.status === externalUploadHandoff.status) {
+      if (await claim(jobId, "effect")) {
+        await recordUploadHandoff(jobId);
+        await atomicJson(path.join(dir(jobId), "last.json"), externalUploadHandoff);
+      }
+      return readStatus(jobId);
+    }
     if (route.status === "visual_review" && !point) {
       // Focus only with the saved plan's permission, before capturing a new frame.
       // Never raise a window underneath a caller-supplied coordinate frame.
@@ -538,6 +560,12 @@ export function registerControlWorkflow(
       return { jobId, status: "capture_route_unavailable", next: "Use a verified CDP download route; no action dispatched." };
     }
     if (!(await claim(jobId, "effect"))) return readStatus(jobId);
+    if (await hasUploadHandoff(jobId)) {
+      // Another worker identified this picker while our own inspection was running.
+      await rm(path.join(dir(jobId), "effect"));
+      await syncDirectory(dir(jobId));
+      return readStatus(jobId);
+    }
     let result = "outcome_unknown";
     let nativeEvidence: Native | undefined;
     try {
@@ -573,6 +601,11 @@ export function registerControlWorkflow(
         result = nativeEvidence.status;
       }
     } catch (error) {
+      // The document can turn an ordinary control into a picker after discovery.
+      if (error instanceof ControlError && error.code === "EXTERNAL_UPLOAD_HANDOFF") {
+        await recordUploadHandoff(jobId);
+        result = externalUploadHandoff.status;
+      }
       // These adapter errors are raised before Playwright dispatches input. A timeout is ambiguous.
       const code = (error as { code?: string }).code ?? "";
       if (

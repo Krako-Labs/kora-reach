@@ -38,11 +38,11 @@ const CORE_TOOLS = [
 ] as const;
 
 const CONTROL_TOOLS = [
-  "browser_back", "browser_click", "browser_dialog_accept", "browser_dialog_dismiss",
+  "browser_back", "browser_check_selection", "browser_click", "browser_dialog_accept", "browser_dialog_dismiss",
   "browser_fill", "browser_forward", "browser_get_attribute", "browser_get_tab",
   "browser_get_text", "browser_list_tabs", "browser_navigate", "browser_press",
   "browser_reload", "browser_screenshot", "browser_select", "browser_snapshot",
-  "browser_start", "browser_status", "browser_stop", "browser_wait_for",
+  "browser_start", "browser_status", "browser_stop", "browser_upload_handoff", "browser_upload_status", "browser_wait_for",
   "computer_activate", "computer_click", "computer_double_click", "computer_list_apps",
   "computer_list_windows", "computer_press", "computer_screenshot", "computer_scroll",
   "computer_status", "computer_type",
@@ -185,10 +185,30 @@ describe.sequential("all registered MCP tools", () => {
   it("publishes the exact tool inventory and annotations", async () => {
     const listed = await client.listTools();
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([...ALL_TOOLS].sort());
+    const selection = listed.tools.find(tool => tool.name === "browser_check_selection");
+    expect(selection?.annotations?.readOnlyHint).toBe(true);
+    expect(selection?.inputSchema.properties).toHaveProperty("expectedDocumentUrl");
+    const handoff = listed.tools.find(tool => tool.name === "browser_upload_handoff");
+    expect(handoff?.inputSchema.properties).toHaveProperty("mode");
+    expect(listed.tools.find(tool => tool.name === "browser_upload_status")?.annotations?.readOnlyHint).toBe(true);
     for (const tool of listed.tools) {
       expect(tool.inputSchema.type).toBe("object");
       expect(tool.annotations).toBeDefined();
     }
+  });
+
+  it("checks an upload handoff through MCP without opening an external browser request", async () => {
+    const result = await client.callTool({
+      name: "browser_upload_status",
+      arguments: {
+        destination: "https://upload.example.test/drafts/synthetic/attachments",
+        browserSession: "inventory-fixture",
+        accountScope: "fixture-account",
+        files: [{ name: "synthetic.txt", sha256: createHash("sha256").update("fixture").digest("hex") }],
+      },
+    });
+    expect(result.isError).not.toBe(true);
+    expect(structured(result)).toMatchObject({ requestHostHandoff: false, uploadVerified: false });
   });
 
   it("executes, polls, writes to, times out, lists, and terminates processes", async () => {
