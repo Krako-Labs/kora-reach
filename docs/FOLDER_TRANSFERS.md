@@ -1,0 +1,56 @@
+# Verified folder transfers
+
+Copy an approved folder, resume an interrupted transfer, and restore a verified copy to a new location. This preview supports POSIX folders on macOS and Linux. Use Python 3.9+ and rsync 3 on both devices. SSH transfers require an already trusted host key and an existing noninteractive SSH login.
+
+- [Copy and resume](#copy-and-resume) a folder without changing the source.
+- [Send to a second device](#send-to-a-second-device) using a private receiver.
+- [Verify and restore](#verify-and-restore) using the original SHA-256 inventory digest.
+- [Supported data](#supported-data) describes the contents and metadata the receipt covers.
+
+<br />
+
+## Copy and resume
+
+Choose a new private job directory outside the source. Keep the source stable during the copy.
+
+~~~sh
+kora transfer copy ./source ./backup-job
+~~~
+
+The job records the source identity and SHA-256 inventory before copying. A retry with the same paths reuses the same job. Verified content is available under `backup-job/data`. The receipt reports the entry count, job ID and inventory digest. Keep the original digest separately when you plan to move or restore the backup.
+
+<br />
+
+## Send to a second device
+
+Install the transfer CLI and rsync 3 on both devices. The receiver uses an unprivileged account and an existing SSH connection with a trusted host key. Choose a private job location for that account.
+
+If a receiver has already been prepared, run this on the sending device. The profile is a JSON document created by `kora transfer prepare` on the receiving device. It binds the SSH alias, receiving directory and original inventory digest.
+
+~~~sh
+kora transfer send ./backup-job ./receiver-profile.json
+~~~
+
+The receiver independently reads the incoming files and compares its inventory to the source digest. A dropped connection can reuse matching partial data. Run the same send again after a longer outage. A successful retry checks the contents of a sealed receiver. It preserves the existing copy.
+
+<br />
+
+## Verify and restore
+
+Read every supported entry in the saved job, then restore into a new private directory. Use the original source inventory digest when checking a moved job on another device.
+
+~~~sh
+kora transfer verify ./backup-job --expect-sha256 "$INVENTORY_SHA256"
+kora transfer restore ./backup-job ./restore-job --expect-sha256 "$INVENTORY_SHA256"
+kora transfer verify ./restore-job --expect-sha256 "$INVENTORY_SHA256"
+~~~
+
+Restored files are under `restore-job/data`. A successful restore independently re-reads the destination bytes. A changed source, a conflicting job location, an unreadable entry, or an inventory mismatch leaves the job incomplete.
+
+<br />
+
+## Supported data
+
+The inventory covers names, directory structure, regular file bytes, supported in-tree relative links, hard-link relationships between files inside the selected tree, POSIX modes, and modification times to whole seconds on files and directories inside the root. The link target text is checked without reading its target. Restore can represent zero-filled ranges as sparse files on filesystems that support them. SHA-256 verifies logical contents. It does not measure disk allocation or bytes sent over SSH.
+
+The implementation does not preserve ownership, ACLs, arbitrary extended attributes, Finder metadata or a bootable system image. A complete macOS account or disaster-recovery backup needs a backup method that supports its metadata and restores the operating system. A regular folder receipt covers only the requested folder and the features listed above.

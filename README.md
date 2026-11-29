@@ -174,6 +174,19 @@ The default service is local-only. ChatGPT in the cloud needs an approved, authe
 
 <br />
 
+## Verified folder transfers
+
+From a checkout or package that includes the transfer command, use a new private job directory. Reach can resume an interrupted copy into the same job. It hashes the destination and can restore the job into a separate location.
+
+~~~sh
+kora transfer copy ./source ./backup-job
+kora transfer restore ./backup-job ./restore-job
+~~~
+
+[Transfer setup, supported metadata and SSH receivers](docs/FOLDER_TRANSFERS.md)
+
+<br />
+
 ## Safety and limits
 
 - **Commands can change things.** Local tests can execute project scripts. Optional Codex can edit source files inside its selected workspace. Commit your work or use a disposable copy first.

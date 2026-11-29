@@ -13,6 +13,8 @@
   "files": [
     "bin",
     "src",
+    "scripts/transfer-folders.py",
+    "scripts/transfer-peer.py",
     "README.md",
     "LICENSE",
     "NOTICE"
