@@ -6,6 +6,7 @@ Copy an approved folder, resume an interrupted transfer, and restore a verified 
 - [Send to a second device](#send-to-a-second-device) using a private receiver.
 - [Verify and restore](#verify-and-restore) using the original SHA-256 inventory digest.
 - [Supported data](#supported-data) describes the contents and metadata the receipt covers.
+- [Acceptance tests](#acceptance-tests) records what survived an interrupted transfer and a clean restore.
 
 <br />
 
@@ -60,3 +61,17 @@ Restored files are under `restore-job/data`. A successful restore independently 
 The inventory covers names, directory structure, regular file bytes, supported in-tree relative links, hard-link relationships between files inside the selected tree, POSIX modes, and modification times to whole seconds on files and directories inside the root. The link target text is checked without reading its target. Restore can represent zero-filled ranges as sparse files on filesystems that support them. SHA-256 verifies logical contents. It does not measure disk allocation or bytes sent over SSH.
 
 The implementation does not preserve ownership, ACLs, arbitrary extended attributes, Finder metadata or a bootable system image. A complete macOS account or disaster-recovery backup needs a backup method that supports its metadata and restores the operating system. A regular folder receipt covers only the requested folder and the features listed above.
+
+
+<br />
+
+## Acceptance tests
+
+A macOS sender copied synthetic data over SSH to an Ubuntu guest on the same physical machine. An independent program then read the restored files and checked each one against the fixture producer’s expected SHA-256.
+
+| Data | Failure or restore exercised | Observed result |
+| --- | --- | --- |
+| 10 GB of allocated, compression-resistant data | Interrupted the active SSH connection during the transfer | The same command reconnected on its second attempt. All 130 restored file paths matched. |
+| 100 GB of logical data with sparse ranges | Restored with the packaged CLI to a new directory and separately audited a fresh ext4 image | All 515 file paths and all 519 entries matched. Rsync sent 84,357,969 protocol bytes during the sparse transfer. |
+
+The [acceptance record](evidence/transfer-acceptance-20261129.json) includes the expected digests, measured allocation, runtime revisions, and commands to repeat the checks.
