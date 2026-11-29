@@ -74,4 +74,4 @@ A macOS sender copied synthetic data over SSH to an Ubuntu guest on the same phy
 | 10 GB of allocated, compression-resistant data | Interrupted the active SSH connection during the transfer | The same command reconnected on its second attempt. All 130 restored file paths matched. |
 | 100 GB of logical data with sparse ranges | Restored with the packaged CLI to a new directory and separately audited a fresh ext4 image | All 515 file paths and all 519 entries matched. Rsync sent 84,357,969 protocol bytes during the sparse transfer. |
 
-The [acceptance record](evidence/transfer-acceptance-20261129.json) includes the expected digests, measured allocation, runtime revisions, and commands to repeat the checks.
+The [acceptance record](https://github.com/Krako-Labs/kora-reach/blob/f587475650cab92979ae9ede8781e8c72605e5ca/docs/evidence/transfer-acceptance-20261129.json) includes the expected digests, measured allocation, runtime revisions, and commands to repeat the checks.
