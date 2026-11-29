@@ -25,7 +25,13 @@ The job records the source identity and SHA-256 inventory before copying. A retr
 
 Install the transfer CLI and rsync 3 on both devices. The receiver uses an unprivileged account and an existing SSH connection with a trusted host key. Choose a private job location for that account.
 
-If a receiver has already been prepared, run this on the sending device. The profile is a JSON document created by `kora transfer prepare` on the receiving device. It binds the SSH alias, receiving directory and original inventory digest.
+On the sending device, use the known SSH alias and the exact new directory you authorize. This command prepares the receiver, binds its reservation to the source job, sends the folder, and verifies the returned receipt. Repeat it with the same arguments to resume.
+
+~~~sh
+kora transfer send ./backup-job --to lab-node --receiver /srv/transfer/backup-job
+~~~
+
+For a receiver that an operator has already prepared, use the profile variant below. The profile is a JSON document created by `kora transfer prepare` on the receiving device. It binds the SSH alias, receiving directory and original inventory digest.
 
 ~~~sh
 kora transfer send ./backup-job ./receiver-profile.json

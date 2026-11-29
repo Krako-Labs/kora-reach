@@ -180,3 +180,45 @@ test('a transient rsync error automatically recovers; permanent permission refus
   assert.equal(refused.error.code, 'permission_denied');
   assert.equal((await readFile(counter, 'utf8')).trim(), 'attempt');
 });
+
+test('failures report counts without private names, and metadata input must be bounded regular data', { skip }, async (t) => {
+  const { source, job } = await fixture(t);
+  const secretName = 'confidential-test-name';
+  await writeFile(path.join(source, secretName), 'test');
+  assert.equal(run('copy', source, job).status, 'verified');
+  await rm(path.join(job, 'data', secretName));
+  const mismatch = run('verify', job).error;
+  assert.deepEqual(mismatch.counts, { missing: 1, extra: 0, changed: 0 });
+  assert.equal(JSON.stringify(mismatch).includes(secretName), false);
+  assert.equal(JSON.stringify(run('verify', path.join(source, secretName, 'entry')).error).includes(secretName), false);
+  const metadata = path.join(job, 'manifest.json');
+  await rm(metadata);
+  const fifo = spawnSync('mkfifo', [metadata]);
+  assert.equal(fifo.status, 0);
+  assert.equal(run('verify', job).error.code, 'invalid_metadata');
+  await rm(metadata);
+  const created = spawnSync('python3', ['-c', 'import sys;open(sys.argv[1],"wb").truncate(65*1024**2)', metadata]);
+  assert.equal(created.status, 0);
+  assert.equal(run('verify', job).error.code, 'invalid_metadata');
+});
+
+test('an unavailable destination flush leaves the job incomplete and safely resumable', { skip }, async (t) => {
+  const { source, job } = await fixture(t);
+  await writeFile(path.join(source, 'file'), 'flush me');
+  const code = [
+    'import importlib.util,os,pathlib,stat,sys',
+    'spec=importlib.util.spec_from_file_location("folders",sys.argv[1]); f=importlib.util.module_from_spec(spec); spec.loader.exec_module(f)',
+    'actual=f.flush_destination',
+    'def fail(fd):',
+    '    if stat.S_ISREG(os.fstat(fd).st_mode): raise f.TransferError("durability_unavailable","injected fault")',
+    '    actual(fd)',
+    'f.flush_destination=fail',
+    'try: f.copy(pathlib.Path(sys.argv[2]).resolve(),pathlib.Path(sys.argv[3]).resolve(),None)',
+    'except f.TransferError as exc: assert exc.code=="durability_unavailable"',
+    'else: raise AssertionError("receipt published before flushing payload")',
+  ].join('\n');
+  const fault = spawnSync('python3', ['-B', '-c', code, script, source, job], { encoding: 'utf8' });
+  assert.equal(fault.status, 0, fault.stderr);
+  assert.equal(run('verify', job).error.code, 'incomplete_job');
+  assert.equal(run('copy', source, job).status, 'verified');
+});

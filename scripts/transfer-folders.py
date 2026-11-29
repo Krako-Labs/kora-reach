@@ -21,10 +21,15 @@ import time
 import uuid
 
 
+MAX_MANIFEST_BYTES = 64 * 1024 ** 2
+MAX_CONTROL_BYTES = 64 * 1024
+
+
 class TransferError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, counts=None):
         super().__init__(message)
         self.code = code
+        self.counts = counts
 
 
 def timestamp():
@@ -53,9 +58,38 @@ def save(path, value):
             os.unlink(tmp)
 
 
-def load(path):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "r", encoding="utf-8") as stream:
-        return json.load(stream)
+def load(path, limit=MAX_CONTROL_BYTES):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise TransferError("invalid_metadata", "Metadata must be a regular file within the size limit.")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise TransferError("invalid_metadata", "Metadata exceeded the size limit.")
+        return json.loads(raw)
+    finally:
+        os.close(fd)
+
+
+def error_report(exc):
+    if isinstance(exc, TransferError):
+        report = {"status": "incomplete", "code": exc.code, "detail": str(exc)}
+        if exc.counts is not None:
+            report["counts"] = exc.counts
+        return report
+    if isinstance(exc, OSError):
+        code, message = {
+            errno.ENOSPC: ("insufficient_space", "The filesystem lacks space for this operation."),
+            errno.EACCES: ("permission_denied", "The current account cannot access the requested scope."),
+            errno.EPERM: ("permission_denied", "The current account cannot access the requested scope."),
+            errno.EROFS: ("read_only", "The selected filesystem is read-only."),
+            errno.ENOENT: ("missing_entry", "A required entry was unavailable."),
+            errno.ELOOP: ("invalid_metadata", "An expected regular file or directory was a symbolic link."),
+        }.get(exc.errno, ("io_error", "The operating system could not complete the requested operation."))
+        return {"status": "incomplete", "code": code, "detail": message}
+    return {"status": "incomplete", "code": "invalid_metadata", "detail": "The transfer metadata is invalid."}
 
 
 def digest(entries):
@@ -73,16 +107,16 @@ def binding(source):
 
 def checked_directory(path):
     if path.is_symlink():
-        raise TransferError("unsupported_root", f"Select the directory itself: {path}")
+        raise TransferError("unsupported_root", "Select the directory itself.")
     resolved = path.resolve(strict=True)
     if not resolved.is_dir():
-        raise TransferError("unsupported_root", f"Expected a directory: {path}")
+        raise TransferError("unsupported_root", "Select an existing directory.")
     return resolved
 
 
 def job_path(path):
     if path.is_symlink() or path.name in ("", ".", ".."):
-        raise TransferError("unsupported_root", f"Select a new job directory: {path}")
+        raise TransferError("unsupported_root", "Select a new job directory.")
     return checked_directory(path.parent) / path.name
 
 
@@ -97,6 +131,11 @@ def locked(root, *, create=False, shared=False):
     if create:
         try:
             root.mkdir(mode=0o700)
+            parent = os.open(root.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                flush_destination(parent)
+            finally:
+                os.close(parent)
             created = True
         except FileExistsError:
             pass
@@ -116,9 +155,19 @@ def locked(root, *, create=False, shared=False):
         os.close(fd)
 
 
-def inventory(root):
+def flush_destination(fd):
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise TransferError("insufficient_space", "The destination could not persist the transfer.") from exc
+        raise TransferError("durability_unavailable", "The destination could not flush the verified contents.") from exc
+
+
+def inventory(root, *, durable=False):
     entries = []
     hardlinks = {}
+    synced_links = set()
 
     def scan(fd, prefix):
         with os.scandir(fd) as listing:
@@ -130,7 +179,7 @@ def inventory(root):
             if stat.S_ISLNK(before.st_mode):
                 target = os.readlink(name, dir_fd=fd)
                 if os.path.isabs(target) or ".." in target.split("/"):
-                    raise TransferError("unsupported_link", f"Link target leaves the supported link scope: {key}")
+                    raise TransferError("unsupported_link", "A symbolic link leaves the supported scope.")
                 entry.update(kind="symlink", target=target)
             elif stat.S_ISDIR(before.st_mode):
                 entry.update(kind="directory", mode=stat.S_IMODE(before.st_mode), mtime=int(before.st_mtime_ns // 10**9))
@@ -145,13 +194,18 @@ def inventory(root):
                 with os.fdopen(file_fd, "rb") as stream:
                     opened = os.fstat(file_fd)
                     if not stat.S_ISREG(opened.st_mode) or identity(before) != identity(opened):
-                        raise TransferError("source_changed", f"Entry changed before it could be read: {key}")
+                        raise TransferError("source_changed", "An entry changed before it could be read.")
                     sha = hashlib.sha256()
                     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                         sha.update(chunk)
                     after = os.fstat(file_fd)
                     if (before.st_size, before.st_ctime_ns) != (after.st_size, after.st_ctime_ns):
-                        raise TransferError("source_changed", f"Entry changed while being read: {key}")
+                        raise TransferError("source_changed", "An entry changed while being read.")
+                    file_key = tuple(identity(after))
+                    if durable and (after.st_nlink == 1 or file_key not in synced_links):
+                        flush_destination(file_fd)
+                        if after.st_nlink > 1:
+                            synced_links.add(file_key)
                 entry.update(kind="file", size=before.st_size, sha256=sha.hexdigest(),
                              mode=stat.S_IMODE(before.st_mode), mtime=int(before.st_mtime_ns // 10**9))
                 if before.st_nlink > 1:
@@ -161,10 +215,12 @@ def inventory(root):
                     else:
                         hardlinks[link_key] = key
             else:
-                raise TransferError("unsupported_entry", f"Unsupported special file in requested scope: {key}")
+                raise TransferError("unsupported_entry", "The selected scope includes an unsupported special file.")
             if before.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX):
-                raise TransferError("unsupported_mode", f"Special mode bits require a separate backup method: {key}")
+                raise TransferError("unsupported_mode", "The selected scope includes unsupported special mode bits.")
             entries.append(entry)
+        if durable:
+            flush_destination(fd)
 
     root_fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
@@ -179,11 +235,11 @@ def compare(expected, actual, code):
         return
     old = {item["path"]: item for item in expected}
     new = {item["path"]: item for item in actual}
-    missing = sorted(old.keys() - new.keys())
-    extra = sorted(new.keys() - old.keys())
-    changed = sorted(name for name in old.keys() & new.keys() if old[name] != new[name])
-    raise TransferError(code, f"Inventory mismatch: missing={len(missing)}, extra={len(extra)}, "
-                              f"changed={len(changed)}. First entries: {(missing + extra + changed)[:3]!r}")
+    counts = {"missing": len(old.keys() - new.keys()), "extra": len(new.keys() - old.keys()),
+              "changed": sum(old[name] != new[name] for name in old.keys() & new.keys())}
+    detail = ", ".join(f"{key}={value}" for key, value in counts.items())
+    raise TransferError(code, f"Inventory mismatch: {detail}.", counts)
+
 
 
 def read_job(root, expected_digest=None):
@@ -200,7 +256,9 @@ def read_job(root, expected_digest=None):
 
 
 def read_manifest(root, job):
-    manifest = load(root / "manifest.json")
+    manifest = load(root / "manifest.json", MAX_MANIFEST_BYTES)
+    if not isinstance(manifest, list):
+        raise TransferError("invalid_manifest", "Expected a source inventory list.")
     if digest(manifest) != job.get("manifestSha256"):
         raise TransferError("invalid_manifest", "The stored source manifest failed its SHA-256 check.")
     return manifest
@@ -253,7 +311,7 @@ def run_rsync(executable, source, root, bandwidth, lock_fd):
                 "Stale file handle", "Connection timed out", "Connection reset by peer",
                 "Network is unreachable", "Network is down", "Transport endpoint is not connected")):
             code = "temporary_connection_failure"
-        raise TransferError(code, f"rsync exited {child.returncode}. Resume the same job. {error.strip()[-600:]}")
+        raise TransferError(code, f"rsync exited {child.returncode}. Resume the same job after resolving this condition.")
     metrics = {}
     for field, key in (("Literal data", "literalBytes"), ("Matched data", "matchedBytes"),
                        ("Number of regular files transferred", "filesTransferred")):
@@ -263,13 +321,16 @@ def run_rsync(executable, source, root, bandwidth, lock_fd):
     return metrics
 
 
-def bytes_needed(source, destination, manifest):
-    # A sparse-capable target can store holes without reserving the entire logical file.
+def supports_sparse(destination):
     with tempfile.TemporaryFile(dir=destination) as probe:
         probe.seek(1024 * 1024)
         probe.write(b"x")
         probe.flush()
-        sparse = os.fstat(probe.fileno()).st_blocks * 512 < 1024 * 1024
+        return os.fstat(probe.fileno()).st_blocks * 512 < 1024 * 1024
+
+
+def bytes_needed(source, sparse, manifest):
+    # A sparse-capable target can store holes without reserving the entire logical file.
     total = 0
     for entry in manifest:
         if entry["kind"] == "file" and "hardlink_to" not in entry:
@@ -303,6 +364,8 @@ def copy(source, root, bandwidth, *, parent_manifest=None, parent_id=None):
             compare(manifest, current, "source_changed")
         else:
             manifest = current
+            if len(encoded(manifest)) > MAX_MANIFEST_BYTES:
+                raise TransferError("inventory_limit", "The inventory exceeds the supported 64 MiB limit.")
             save(root / "manifest.json", manifest)
             job["manifestSha256"] = digest(manifest)
             save(root / "job.json", job)
@@ -313,7 +376,7 @@ def copy(source, root, bandwidth, *, parent_manifest=None, parent_id=None):
             directory.mkdir(mode=0o700, exist_ok=True)
             checked_directory(directory)
         if job["status"] == "planning":
-            if shutil.disk_usage(root).free < bytes_needed(source, root / "scratch", manifest):
+            if shutil.disk_usage(root).free < bytes_needed(source, supports_sparse(root / "scratch"), manifest):
                 raise TransferError("insufficient_space", "The destination lacks space for the planned copy.")
         resumed = job["status"] == "copying"
         job.update(status="copying", lastStartedAt=timestamp())
@@ -330,7 +393,7 @@ def copy(source, root, bandwidth, *, parent_manifest=None, parent_id=None):
                     raise
                 time.sleep(attempt)
         compare(manifest, inventory(source), "source_changed")
-        compare(manifest, inventory(root / "data"), "destination_mismatch")
+        compare(manifest, inventory(root / "data", durable=True), "destination_mismatch")
         if binding(source) != source_id or binding(root) != job["jobRoot"]:
             raise TransferError("job_identity_changed", "The source or destination changed during verification.")
         metrics["attempts"] = attempt
@@ -341,7 +404,13 @@ def copy(source, root, bandwidth, *, parent_manifest=None, parent_id=None):
 
 
 def summary(job, manifest, reused=False):
-    return {"status": "verified", "kind": job["kind"], "jobId": job["id"], "entries": len(manifest),
+    return {"status": "verified", "scope": "folder_contents", "contentVerified": [
+                "relative_names", "complete_inventory", "regular_file_byte_lengths", "regular_file_sha256"],
+            "metadataVerified": [
+                "entry_types", "relative_links", "hard_links", "posix_modes", "mtime_seconds"],
+            "metadataOutsideScope": ["owners", "groups", "acls", "extended_attributes", "creation_times",
+                                     "sparse_allocation_layout", "encryption_at_rest", "whole_system_recovery"],
+            "kind": job["kind"], "jobId": job["id"], "entries": len(manifest),
             "files": sum(e["kind"] == "file" for e in manifest), "inventorySha256": job["manifestSha256"],
             "logicalBytes": sum(e.get("size", 0) for e in manifest), "reusedVerifiedJob": reused,
             "lastAttempt": job.get("lastAttempt"), "verifiedAt": timestamp()}
@@ -385,11 +454,6 @@ def main():
 if __name__ == "__main__":
     try:
         print(json.dumps(main(), ensure_ascii=True))
-    except (TransferError, OSError, ValueError, KeyError) as exc:
-        code = getattr(exc, "code", "io_error")
-        if isinstance(exc, OSError):
-            code = {errno.ENOSPC: "insufficient_space", errno.EACCES: "permission_denied",
-                    errno.EPERM: "permission_denied", errno.EROFS: "read_only"}.get(exc.errno, "io_error")
-        print(json.dumps({"status": "incomplete", "code": code, "detail": str(exc)}, ensure_ascii=True),
-              file=sys.stderr)
+    except (TransferError, OSError, ValueError, KeyError, TypeError, RecursionError, AttributeError) as exc:
+        print(json.dumps(error_report(exc), ensure_ascii=True), file=sys.stderr)
         sys.exit(1)

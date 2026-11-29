@@ -423,6 +423,7 @@ async function runTransfer(args) {
       "kora transfer copy <source> <job>        Copy or resume the same folder job.",
       "kora transfer verify <job>               Read and hash the saved contents.",
       "kora transfer restore <job> <target>     Restore to a new job and verify it.",
+      "kora transfer send <job> --to <alias> --receiver <directory>",
       "kora transfer prepare <directory> --host <alias> --sha256 <digest>",
       "kora transfer send <job> <profile>       Send to the prepared SSH receiver.",
       "Run kora transfer <command> --help for the supported options.",
@@ -433,9 +434,24 @@ async function runTransfer(args) {
   if (process.platform === "win32") throw new Error("Folder transfer requires a POSIX system, Python 3 and rsync 3.");
   const helper = fileURLToPath(new URL(peer ? "../scripts/transfer-peer.py" : "../scripts/transfer-folders.py", import.meta.url));
   const status = await new Promise((resolve, reject) => {
-    const child = spawn("python3", ["-I", helper, verb, ...rest], { stdio: "inherit" });
+    // A supervisor may stop only the CLI PID. Keep the transfer and its rsync/SSH
+    // children in one owned process group so a normal stop reaches all of them.
+    const child = spawn("python3", ["-I", helper, verb, ...rest], { stdio: "inherit", detached: true });
+    const forward = new Map();
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      const handler = () => {
+        if (!child.pid) return;
+        try { process.kill(-child.pid, signal); }
+        catch (error) { if (error.code !== "ESRCH") reject(error); }
+      };
+      forward.set(signal, handler);
+      process.on(signal, handler);
+    }
     child.once("error", reject);
-    child.once("close", code => resolve(code ?? 1));
+    child.once("close", (code, signal) => {
+      for (const [name, handler] of forward) process.off(name, handler);
+      resolve(code ?? (128 + (os.constants.signals[signal] ?? 0)));
+    });
   }).catch(error => {
     if (error.code === "ENOENT") throw new Error("Install Python 3 to use folder transfers.");
     throw error;

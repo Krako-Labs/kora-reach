@@ -68,16 +68,27 @@ def prepare(args):
             if any(existing.get(key) != profile.get(key) for key in keys):
                 raise Error("destination_conflict", "The reserved receiver belongs to a different transfer.")
             profile = existing
+            if job.get("receiverPrepared"):
+                return profile
         (root / "incoming").mkdir(mode=0o700, exist_ok=True)
         folders.save(root / "receiver.json", profile)
         # The SSH entry and module config live outside the writable incoming folder.
         for name in ("transfer-folders.py", "transfer-peer.py"):
-            if not (root / name).exists():
-                shutil.copyfile(HERE / name, root / name)
+            temporary = root / f".{name}.preparing"
+            with (HERE / name).open("rb") as source, temporary.open("wb") as output:
+                shutil.copyfileobj(source, output)
+                output.flush()
+                folders.flush_destination(output.fileno())
+            os.replace(temporary, root / name)
         settings = ["use chroot = no", f"[{profile['id']}]", f"path = {root / 'incoming'}",
                     "read only = no", "write only = yes", "list = no", "munge symlinks = no",
                     "refuse options = delete* remove-source-files devices specials"]
-        (root / "rsyncd.conf").write_text("\n".join(settings) + "\n", encoding="utf8")
+        with (root / "rsyncd.conf").open("w", encoding="utf8") as config:
+            config.write("\n".join(settings) + "\n")
+            config.flush()
+            folders.flush_destination(config.fileno())
+        job.update(receiverPrepared=True, sparseCapable=folders.supports_sparse(root))
+        folders.save(root / "job.json", job)
         return profile
 
 
@@ -89,7 +100,9 @@ def receiver(action, reservation):
         if reservation != profile["id"] or job["id"] != reservation or str(HERE) != profile["directory"]:
             raise Error("invalid_peer", "The receiver does not match its original job.")
         if action == "status":
-            return {"id": reservation, "status": job["status"], "manifestSha256": job["manifestSha256"]}
+            return {"id": reservation, "status": job["status"], "manifestSha256": job["manifestSha256"],
+                    "availableBytes": shutil.disk_usage(HERE).free, "sparseCapable": job.get("sparseCapable", False),
+                    "empty": not any((HERE / "incoming").iterdir())}
         if action == "serve":
             if job["status"] != "receiving":
                 raise Error("job_sealed", "This receiver is closed for writes.")
@@ -105,7 +118,7 @@ def receiver(action, reservation):
         if job["status"] == "receiving":
             if set(os.listdir(incoming)) != {"manifest.json", "data"}:
                 raise Error("incomplete_job", "Receiver still needs the full inventory and data folder.")
-            observed = folders.load(incoming / "manifest.json")
+            observed = folders.load(incoming / "manifest.json", folders.MAX_MANIFEST_BYTES)
             if folders.digest(observed) != profile["manifestSha256"]:
                 raise Error("invalid_manifest", "Received inventory disagrees with the source digest.")
             folders.compare(observed, folders.inventory(incoming / "data"), "destination_mismatch")
@@ -116,7 +129,13 @@ def receiver(action, reservation):
             if not os.path.lexists(target):
                 os.rename(incoming / target.name, target)
         manifest = folders.read_manifest(HERE, job)
-        folders.compare(manifest, folders.inventory(data_path), "destination_mismatch")
+        folders.compare(manifest, folders.inventory(data_path, durable=True), "destination_mismatch")
+        remaining = os.open(incoming, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            folders.flush_destination(remaining)
+        finally:
+            os.close(remaining)
+        folders.save(manifest_path, manifest)
         job.update(status="verified", verifiedAt=folders.timestamp())
         folders.save(HERE / "job.json", job)
         return folders.summary(job, manifest)
@@ -138,19 +157,42 @@ def remote_error(result):
     detail = result.stderr.strip()
     try:
         report = json.loads(detail)
-        return Error(report["code"], report["detail"])
-    except (ValueError, TypeError, KeyError):
+        code = report.get("code")
+        messages = {
+            "destination_conflict": "The requested receiver belongs to another job.",
+            "permission_denied": "The receiver cannot access the requested scope.",
+            "insufficient_space": "The receiver lacks enough free space.",
+            "job_busy": "Another operation is using this receiver.",
+            "temporary_connection_failure": "The receiver connection was interrupted.",
+            "invalid_manifest": "The receiver could not validate the source inventory.",
+            "invalid_metadata": "The receiver rejected invalid transfer metadata.",
+            "destination_mismatch": "The received inventory differs from the source.",
+            "destination_changed": "The verified receiver contents changed.",
+            "invalid_peer": "The published receiver does not match the requested scope.",
+            "job_sealed": "The receiver is closed for writes.",
+            "incomplete_job": "The receiver has not received the full transfer.",
+            "durability_unavailable": "The receiver could not flush the verified contents.",
+        }
+        counts = report.get("counts")
+        if not (isinstance(counts, dict) and set(counts) == {"missing", "extra", "changed"} and
+                all(type(value) is int and 0 <= value <= 10**9 for value in counts.values())):
+            counts = None
+        if code in messages:
+            return Error(code, messages[code], counts)
+    except (ValueError, TypeError, KeyError, AttributeError):
         pass
     for marker in ("Permission denied", "Host key verification failed", "REMOTE HOST IDENTIFICATION HAS CHANGED"):
         if marker in detail:
             return Error("peer_authentication_required", "The approved SSH identity and host key must match.")
+    if "No space left on device" in detail:
+        return Error("insufficient_space", "The receiver ran out of storage. Resume the same job after freeing space.")
     if result.returncode == 127 and "kora" in detail:
         return Error("peer_install_required", "Install the transfer-capable KORA CLI on the selected receiver.")
     if result.returncode in (10, 12, 30, 35, 255) and any(word in detail.lower() for word in (
             "timed out", "reset by peer", "connection refused", "connection closed", "connection unexpectedly closed", "broken pipe",
             "temporary failure", "network is unreachable")):
         return Error("temporary_connection_failure", "The approved receiver connection was interrupted.")
-    return Error("peer_failed", f"Peer exited {result.returncode}: {detail[-500:]}")
+    return Error("peer_failed", f"The receiver exited with status {result.returncode}.")
 
 
 def send(args):
@@ -174,7 +216,8 @@ def send(args):
     root = folders.job_path(args.job)
     with folders.locked(root, shared=True):
         job = folders.read_job(root)
-        source_digest = folders.digest(folders.verify(root, job))
+        manifest = folders.verify(root, job)
+        source_digest = folders.digest(manifest)
         stats = {}
         for attempt in range(1, 4):
             try:
@@ -194,6 +237,9 @@ def send(args):
                 if state.get("id") != profile["id"] or state.get("manifestSha256") != profile["manifestSha256"]:
                     raise Error("scope_mismatch", "SSH reached a different receiver.")
                 if state["status"] == "receiving":
+                    if state.get("empty") and state["availableBytes"] < folders.bytes_needed(
+                            root / "data", state["sparseCapable"], manifest):
+                        raise Error("insufficient_space", "The receiver lacks space for the planned transfer.")
                     # --rsync-path is a fixed product entry point. Its only argument is the reservation ID.
                     server = shlex.join([*entry, "serve", profile["id"]])
                     rsync = [folders.rsync_binary(), "--recursive", "--times", "--perms", "--hard-links",
@@ -256,7 +302,6 @@ def main():
 if __name__ == "__main__":
     try:
         print(json.dumps(main(), ensure_ascii=True))
-    except (Error, OSError, ValueError, KeyError) as exc:
-        print(json.dumps({"status": "incomplete", "code": getattr(exc, "code", "io_error"),
-                          "detail": str(exc)}), file=sys.stderr)
+    except (Error, OSError, ValueError, KeyError, TypeError, RecursionError, AttributeError) as exc:
+        print(json.dumps(folders.error_report(exc), ensure_ascii=True), file=sys.stderr)
         sys.exit(1)
