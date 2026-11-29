@@ -14,10 +14,12 @@ let dir: string;
 let config: AppConfig;
 beforeEach(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), "reach-upload-auth-"));
+  const bearer = randomBytes(32).toString("base64url");
+  const approvalKey = randomBytes(32).toString("base64url");
   config = loadConfig({
-    MCP_AUTH_TOKEN: randomBytes(32).toString("base64url"),
+    MCP_AUTH_TOKEN: bearer,
     MCP_OAUTH_ENABLED: "true",
-    MCP_OAUTH_APPROVAL_KEY: randomBytes(32).toString("base64url"),
+    MCP_OAUTH_APPROVAL_KEY: approvalKey,
     MCP_PUBLIC_URL: "http://127.0.0.1:34567",
     MCP_OAUTH_STATE_FILE: path.join(dir, "oauth.json"),
   }, dir);
