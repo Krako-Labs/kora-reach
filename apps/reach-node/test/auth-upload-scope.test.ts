@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -14,9 +15,9 @@ let config: AppConfig;
 beforeEach(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), "reach-upload-auth-"));
   config = loadConfig({
-    MCP_AUTH_TOKEN: "fixture-static",
+    MCP_AUTH_TOKEN: randomBytes(32).toString("base64url"),
     MCP_OAUTH_ENABLED: "true",
-    MCP_OAUTH_APPROVAL_KEY: "fixture-approval",
+    MCP_OAUTH_APPROVAL_KEY: randomBytes(32).toString("base64url"),
     MCP_PUBLIC_URL: "http://127.0.0.1:34567",
     MCP_OAUTH_STATE_FILE: path.join(dir, "oauth.json"),
   }, dir);
