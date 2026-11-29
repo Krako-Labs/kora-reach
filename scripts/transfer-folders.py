@@ -2,6 +2,7 @@
 """Resume and verify an explicitly selected POSIX folder copy with rsync 3."""
 import argparse
 import contextlib
+import ctypes
 import datetime
 import errno
 import fcntl
@@ -126,21 +127,47 @@ def disjoint(left, right):
         raise TransferError("overlapping_roots", "The source, job and restore roots must be separate.")
 
 
+def publish_initial_job(root, initial):
+    # Unlike rename(), these OS operations never replace an existing empty directory.
+    if sys.platform == "darwin":
+        name, flag = "renameatx_np", 4  # RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        name, flag = "renameat2", 1  # RENAME_NOREPLACE
+    else:
+        name, flag = "", 0
+    rename = getattr(ctypes.CDLL(None, use_errno=True), name, None) if name else None
+    if rename is None:
+        raise TransferError("atomic_create_unavailable", "Choose a macOS or Linux destination supporting exclusive directory rename.")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    parent = os.open(root.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".kora-transfer-init-", dir=root.parent) as temporary:
+            stage = Path(temporary)
+            # The directory keeps its inode when the completed reservation moves into place.
+            job_root = {**binding(stage), "path": str(root)}
+            save(stage / "job.json", {**initial, "jobRoot": job_root})
+            if rename(parent, os.fsencode(stage.name), parent, os.fsencode(root.name), flag):
+                code = ctypes.get_errno()
+                if code in (errno.EEXIST, errno.ENOTEMPTY):
+                    return  # A competing initializer won. The caller validates its job.
+                if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+                    raise TransferError("atomic_create_unavailable", "Select a destination filesystem supporting exclusive directory rename.")
+                raise OSError(code, os.strerror(code))
+    finally:
+        os.close(parent)
+
+
 @contextlib.contextmanager
-def locked(root, *, create=False, shared=False):
-    created = False
-    if create:
-        try:
-            root.mkdir(mode=0o700)
-            parent = os.open(root.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                flush_destination(parent)
-            finally:
-                os.close(parent)
-            created = True
-        except FileExistsError:
-            pass
-    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+def locked(root, *, initial=None, shared=False):
+    flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+    try:
+        fd = os.open(root, flags)
+    except FileNotFoundError:
+        if initial is None:
+            raise
+        publish_initial_job(root, initial)
+        fd = os.open(root, flags)
     try:
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -149,9 +176,16 @@ def locked(root, *, create=False, shared=False):
             fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise TransferError("job_busy", "An existing process owns this job.") from exc
-        if not created and not (root / "job.json").is_file():
+        if not (root / "job.json").is_file():
             raise TransferError("destination_conflict", "The selected directory is not a Reach transfer job.")
-        yield fd, created
+        if initial is not None:
+            # A retry after a failed parent flush must make the published name durable too.
+            parent = os.open(root.parent, flags)
+            try:
+                flush_destination(parent)
+            finally:
+                os.close(parent)
+        yield fd
     finally:
         os.close(fd)
 
@@ -361,17 +395,14 @@ def bytes_needed(manifest, storage, hole_ratio):
 def copy(source, root, bandwidth, *, parent_manifest=None, parent_id=None):
     disjoint(source, root)
     exe = rsync_binary()
-    with locked(root, create=True) as (lock_fd, created):
-        kind = "restore" if parent_manifest is not None else "copy"
-        source_id = binding(source)
-        if created:
-            job = {"format": 1, "id": str(uuid.uuid4()), "source": source_id, "jobRoot": binding(root),
-                   "kind": kind, "parentJob": parent_id, "status": "planning", "createdAt": timestamp()}
-            save(root / "job.json", job)
-        else:
-            job = read_job(root)
-            if job["source"] != source_id or job["kind"] != kind or job["parentJob"] != parent_id:
-                raise TransferError("source_identity_changed", "Use the original source, job and restore roots.")
+    kind = "restore" if parent_manifest is not None else "copy"
+    source_id = binding(source)
+    initial = {"format": 1, "id": str(uuid.uuid4()), "source": source_id, "kind": kind,
+               "parentJob": parent_id, "status": "planning", "createdAt": timestamp()}
+    with locked(root, initial=initial) as lock_fd:
+        job = read_job(root)
+        if job["source"] != source_id or job["kind"] != kind or job["parentJob"] != parent_id:
+            raise TransferError("source_identity_changed", "Use the original source, job and restore roots.")
         storage = {} if job["status"] == "planning" else None
         current = inventory(source, storage=storage)
         if parent_manifest is not None:

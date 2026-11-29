@@ -53,23 +53,19 @@ def prepare(args):
             profile["sourceId"] = str(uuid.UUID(args.source_id))
         except ValueError as exc:
             raise Error("invalid_peer", "Expected the original source job ID.") from exc
-    with folders.locked(root, create=True) as (_lock_fd, created):
-        if created:
-            job = {"format": 1, "id": profile["id"], "kind": "received", "jobRoot": folders.binding(root),
-                   "source": {"type": "peer"}, "manifestSha256": args.sha256, "profile": profile,
-                   "status": "receiving", "createdAt": folders.timestamp()}
-            folders.save(root / "job.json", job)
-        else:
-            job = folders.read_job(root)
-            if job["kind"] != "received":
-                raise Error("destination_conflict", "This directory belongs to another job.")
-            existing = profile_value(job.get("profile") or folders.load(root / "receiver.json"))
-            keys = ("directory", "manifestSha256", "peer", "sourceId")
-            if any(existing.get(key) != profile.get(key) for key in keys):
-                raise Error("destination_conflict", "The reserved receiver belongs to a different transfer.")
-            profile = existing
-            if job.get("receiverPrepared"):
-                return profile
+    initial = {"format": 1, "id": profile["id"], "kind": "received", "source": {"type": "peer"},
+               "manifestSha256": args.sha256, "profile": profile, "status": "receiving", "createdAt": folders.timestamp()}
+    with folders.locked(root, initial=initial):
+        job = folders.read_job(root)
+        if job["kind"] != "received":
+            raise Error("destination_conflict", "This directory belongs to another job.")
+        existing = profile_value(job.get("profile") or folders.load(root / "receiver.json"))
+        keys = ("directory", "manifestSha256", "peer", "sourceId")
+        if any(existing.get(key) != profile.get(key) for key in keys):
+            raise Error("destination_conflict", "The reserved receiver belongs to a different transfer.")
+        profile = existing
+        if job.get("receiverPrepared"):
+            return profile
         (root / "incoming").mkdir(mode=0o700, exist_ok=True)
         folders.save(root / "receiver.json", profile)
         # The SSH entry and module config live outside the writable incoming folder.
@@ -94,7 +90,7 @@ def prepare(args):
 
 def receiver(action, reservation):
     # SSH calls one of these fixed verbs on the prepared job's own receiver.
-    with folders.locked(HERE) as (lock_fd, _created):
+    with folders.locked(HERE) as lock_fd:
         profile = profile_value(folders.load(HERE / "receiver.json"))
         job = folders.read_job(HERE)
         if reservation != profile["id"] or job["id"] != reservation or str(HERE) != profile["directory"]:

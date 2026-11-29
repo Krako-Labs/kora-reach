@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
@@ -8,6 +8,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const script = fileURLToPath(new URL('../scripts/transfer-folders.py', import.meta.url));
 const python = spawnSync('python3', ['--version'], { encoding: 'utf8' });
@@ -90,6 +91,10 @@ test('overlapping folders, external symlinks, unrelated destinations and changed
   assert.equal(run('copy', source, path.join(source, 'nested')).error.code, 'overlapping_roots');
   const unrelated = path.join(root, 'unrelated');
   await mkdir(unrelated, { mode: 0o700 });
+  const emptyIdentity = (await stat(unrelated)).ino;
+  assert.equal(run('copy', source, unrelated).error.code, 'destination_conflict');
+  assert.equal((await stat(unrelated)).ino, emptyIdentity);
+  assert.deepEqual(await readdir(unrelated), []);
   await writeFile(path.join(unrelated, 'untouched'), 'x');
   assert.equal(run('copy', source, unrelated).error.code, 'destination_conflict');
   await symlink('../unrelated', path.join(source, 'outside'));
@@ -244,4 +249,88 @@ test('space estimates use verified logical content and the destination rsync wri
   assert.equal(sparse, 2 * 1024 * 1024);
   assert.equal(full, size);
   assert.ok(ratio >= 0 && ratio <= 1);
+});
+
+// Stop the fixture process at the first regular-file flush. This exercises the
+// command's publication boundary without relying on the names of private files.
+function interruptFirstFlush(mode, entry, ...args) {
+  const injection = [
+    'import errno, os, runpy, signal, stat, sys',
+    'mode, entry = sys.argv[1:3]',
+    'original = os.fsync',
+    'def interrupt(fd):',
+    '    if stat.S_ISREG(os.fstat(fd).st_mode):',
+    '        if mode == "kill": os.kill(os.getpid(), signal.SIGKILL)',
+    '        raise OSError(errno.ENOSPC, "fixture write interrupted")',
+    '    return original(fd)',
+    'os.fsync = interrupt',
+    'sys.argv = [entry, *sys.argv[3:]]',
+    'runpy.run_path(entry, run_name="__main__")',
+  ].join('\n');
+  const child = spawnSync('python3', ['-IB', '-c', injection, mode, entry, ...args],
+    { encoding: 'utf8', timeout: 10_000 });
+  assert.ifError(child.error);
+  if (mode === 'kill') {
+    assert.equal(child.signal, 'SIGKILL', child.stderr);
+  } else {
+    assert.equal(child.status, 1, child.stderr);
+    assert.equal(JSON.parse(child.stderr).code, 'insufficient_space');
+  }
+}
+
+test('copy and restore recover at the same paths after interrupted initial metadata writes', { skip }, async (t) => {
+  const { source, job, recovered } = await fixture(t);
+  const contents = 'initialization recovery fixture';
+  await writeFile(path.join(source, 'payload'), contents);
+
+  interruptFirstFlush('full', script, 'copy', source, job);
+  const copy = run('copy', source, job);
+  assert.equal(copy.status, 'verified', JSON.stringify(copy));
+  assert.equal(run('copy', source, job).jobId, copy.jobId);
+
+  interruptFirstFlush('kill', script, 'restore', job, recovered);
+  const restore = run('restore', job, recovered);
+  assert.equal(restore.status, 'verified', JSON.stringify(restore));
+  assert.equal(restore.inventorySha256, copy.inventorySha256);
+  assert.equal(run('restore', job, recovered).jobId, restore.jobId);
+  assert.equal(await readFile(path.join(recovered, 'data', 'payload'), 'utf8'), contents);
+});
+
+test('receiver preparation recovers at the same path after its process is killed', {
+  skip: skip || (process.getuid?.() === 0 && 'Receiver requires an unprivileged account.'),
+}, async (t) => {
+  const { job } = await fixture(t);
+  const peer = fileURLToPath(new URL('../scripts/transfer-peer.py', import.meta.url));
+  const args = [peer, 'prepare', job, '--host', 'fixture-node', '--sha256', '0'.repeat(64)];
+  interruptFirstFlush('kill', ...args);
+  function prepare() {
+    const result = spawnSync('python3', args, { encoding: 'utf8', timeout: 10_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  const profile = prepare();
+  assert.match(profile.id, /^[0-9a-f]{32}$/);
+  assert.equal(prepare().id, profile.id);
+});
+
+test('concurrent first copies publish one job identity', { skip }, async (t) => {
+  const { source, job } = await fixture(t);
+  await writeFile(path.join(source, 'payload'), 'concurrent initialization');
+  const exec = promisify(execFile);
+  const attempts = await Promise.allSettled(Array.from({ length: 4 }, () =>
+    exec('python3', [script, 'copy', source, job], { timeout: 10_000 })));
+  const published = [];
+  for (const attempt of attempts) {
+    if (attempt.status === 'fulfilled') {
+      const receipt = JSON.parse(attempt.value.stdout);
+      assert.equal(receipt.status, 'verified');
+      published.push(receipt.jobId);
+    } else {
+      assert.ok(attempt.reason.stderr, String(attempt.reason));
+      assert.equal(JSON.parse(attempt.reason.stderr).code, 'job_busy', attempt.reason.stderr);
+    }
+  }
+  assert.ok(published.length > 0, 'at least one initializer should finish');
+  assert.deepEqual([...new Set(published)], [run('verify', job).jobId]);
 });
