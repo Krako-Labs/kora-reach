@@ -6,7 +6,6 @@ import {
   chmod,
   copyFile,
   cp,
-  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -14,11 +13,9 @@ import {
   readFile,
   readdir,
   readlink,
-  realpath,
   rename,
   rm,
   stat,
-  unlink,
   writeFile,
 } from "node:fs/promises";
 import os from "node:os";
@@ -30,6 +27,7 @@ import { errorMessage } from "./errors.js";
 import type { WorkspacePolicy } from "./workspace-policy.js";
 import { ReachAudit } from "./reach-audit.js";
 import { expandPath } from "./paths.js";
+import { stageOutput } from "./staged-delivery.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -353,43 +351,7 @@ export class FileService {
   }
 
   async stageNewFile(content: string, encoding: FileContentEncoding): Promise<Record<string, unknown>> {
-    const data = decodeContent(content, encoding);
-    if (data.length > this.#options.maxChunkBytes) {
-      throw new Error(`Staged file exceeds the ${this.#options.maxChunkBytes} byte limit`);
-    }
-    // Only the configured default workspace is eligible. The caller cannot select a
-    // source, parent or final destination. Canonicalize before creating either name.
-    const workspace = await realpath(this.resolve("."));
-    const id = randomUUID();
-    const stagedPath = this.resolve(path.join(workspace, `kora-staged-${id}.${encoding === "utf8" ? "txt" : "bin"}`), undefined, true);
-    const temporaryPath = this.resolve(path.join(workspace, `.kora-${id}.part`), undefined, true);
-    const handle = await open(temporaryPath, "wx+", 0o600);
-    try {
-      const created = await handle.stat();
-      const isCreatedFile = async (candidate: string) => {
-        const entry = await lstat(this.resolve(candidate, undefined, true));
-        return entry.isFile() && entry.dev === created.dev && entry.ino === created.ino &&
-          await realpath(path.dirname(candidate)) === workspace;
-      };
-      try {
-        if (!await isCreatedFile(temporaryPath)) throw new Error("Staging path changed");
-        await handle.writeFile(data);
-        await handle.sync();
-        const sha256 = createHash("sha256").update(data).digest("hex");
-        const verify = createHash("sha256");
-        for await (const chunk of handle.createReadStream({ start: 0, autoClose: false })) verify.update(chunk);
-        if (verify.digest("hex") !== sha256) throw new Error("Staged content verification failed");
-        if (!await isCreatedFile(temporaryPath)) throw new Error("Staging path changed");
-        // A hard link publishes complete bytes and can never replace an existing name.
-        await link(temporaryPath, this.resolve(stagedPath, undefined, true));
-        if (!await isCreatedFile(stagedPath)) throw new Error("Published staging path changed");
-        return { status: "staged", delivery: "pending", path: stagedPath, bytesWritten: data.length, sha256 };
-      } finally {
-        if (await isCreatedFile(temporaryPath)) await unlink(temporaryPath);
-      }
-    } finally {
-      await handle.close();
-    }
+    return stageOutput(this, decodeContent(content, encoding), encoding, this.#options.maxChunkBytes);
   }
 
   async uploadChunk(

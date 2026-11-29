@@ -1,0 +1,93 @@
+{
+  "candidateCommit": "1bb06541f20141506ea61ac997aa35f9189f964d",
+  "testedAtUtc": "2026-11-29T14:19:32.119Z",
+  "setup": {
+    "platform": "Ubuntu 24.04 ARM64",
+    "hypervisor": "Lima 2.2.0 / Apple Virtualization.framework",
+    "cpus": 1,
+    "memoryGiB": 2,
+    "hostFilesystemMounts": 0,
+    "service": "shipped kora-reach.service, enabled in systemd user manager, login lingering enabled",
+    "state": "fresh isolated user state",
+    "runtime": "Node v24.22.1",
+    "officialImageSha256": "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e",
+    "imagePublishedChecksum": "https://cloud-images.ubuntu.com/releases/noble/release-20261017/SHA256SUMS"
+  },
+  "procedure": "Boot the configured VM, record a verified source file, shut down the entire guest, then boot it again. A separate enabled user unit starts the DNS and TLS fixture on boot, calls the candidate route check and retry functions, and verifies the original file and a new copy through authenticated MCP. No service-start or file-repair command was issued after the second boot.",
+  "scope": {
+    "dns": "A real guest-local UDP authority returned NXDOMAIN for only the isolated test hostname for its first 7.5s per boot. The host and guest system resolvers were unchanged. The fixture used a locally trusted certificate.",
+    "authentication": "Private static bearer admission on this isolated refresh. The route check also verified OAuth metadata and anonymous rejection. No user consent was performed.",
+    "actualWorkRegistration": "not exercised",
+    "publicTunnelProviderRestart": "not exercised"
+  },
+  "initialBoot": {
+    "bootId": "1829abab-9a3b-46f9-95f2-1cb40d0cd198",
+    "phase": "initial-boot",
+    "bootStartUtc": "2026-11-29T14:18:47.324Z",
+    "reachUnit": {
+      "MainPID": "1885",
+      "ActiveState": "active",
+      "UnitFileState": "enabled",
+      "ActiveEnterTimestampMonotonic": "123456721",
+      "InvocationID": "5a6e0813c77b4284b1fbc7dde3e67520"
+    },
+    "observerUnitEnabled": true,
+    "noHostMounts": true,
+    "nodeId": "node_b2e79c28-a8ad-4e51-a4a6-f5c659100a6c",
+    "localAuth": "static_bearer",
+    "dns": {
+      "resolver": "isolated UDP authority 127.0.0.2:15353",
+      "blockedForMs": 7500,
+      "negativeResponses": 6,
+      "positiveResponses": 4,
+      "routeStates": [
+        "pending",
+        "pending",
+        "ready_for_registration"
+      ],
+      "recoveryMs": 10090
+    },
+    "authenticatedAfterDns": true,
+    "anonymousStatus": 401,
+    "sha256": "75b86cdd93bd867dbb5d5bb4066123dba3c351458c2339676878fa066a3bbc80",
+    "bytes": 63,
+    "uptimeSeconds": 134.26,
+    "finishedUtc": "2026-11-29T14:18:57.871Z"
+  },
+  "coldBoot": {
+    "bootId": "b503abc0-1809-4612-8bf6-fc697c7662d2",
+    "phase": "cold-boot",
+    "bootStartUtc": "2026-11-29T14:19:21.055Z",
+    "reachUnit": {
+      "MainPID": "735",
+      "ActiveState": "active",
+      "UnitFileState": "enabled",
+      "ActiveEnterTimestampMonotonic": "5315422",
+      "InvocationID": "0cf60376eafb4c1d90898b47d4ca278f"
+    },
+    "observerUnitEnabled": true,
+    "noHostMounts": true,
+    "nodeId": "node_b2e79c28-a8ad-4e51-a4a6-f5c659100a6c",
+    "localAuth": "static_bearer",
+    "dns": {
+      "resolver": "isolated UDP authority 127.0.0.2:15353",
+      "blockedForMs": 7500,
+      "negativeResponses": 6,
+      "positiveResponses": 4,
+      "routeStates": [
+        "pending",
+        "pending",
+        "ready_for_registration"
+      ],
+      "recoveryMs": 9755
+    },
+    "authenticatedAfterDns": true,
+    "anonymousStatus": 401,
+    "copyReread": true,
+    "sha256": "75b86cdd93bd867dbb5d5bb4066123dba3c351458c2339676878fa066a3bbc80",
+    "bytes": 63,
+    "uptimeSeconds": 16.99,
+    "finishedUtc": "2026-11-29T14:19:32.119Z"
+  },
+  "fixtureSourceSha256": "ce0eae6414d2495c109178778ef69d98da5562b9cf43d1ae4d2ea900f8ad3bba"
+}

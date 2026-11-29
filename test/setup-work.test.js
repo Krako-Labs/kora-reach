@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { funnelEndpoint, publishFunnel } from "../scripts/setup-work.mjs";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { copyLocalApprovalKey, funnelEndpoint, publishFunnel } from "../scripts/setup-work.mjs";
 
 const endpoint = "https://reach-qa.tail.example.ts.net/mcp";
 const hostname = new URL(endpoint).hostname;
@@ -34,4 +37,24 @@ test("the Work installer preserves other routes and stops on a device identity c
 });
 test("an unavailable Tailscale session cannot provide a public endpoint", () => {
   assert.throws(() => funnelEndpoint(() => JSON.stringify({ BackendState: "NeedsLogin" })), /sign-in/);
+});
+
+test("only a local interactive request can copy its own saved device key", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "reach-clipboard-"));
+  const value = "A".repeat(32);
+  try {
+    await writeFile(path.join(root, "settings.json"), JSON.stringify({ chatgptUrl: endpoint }), { mode: 0o600 });
+    await writeFile(path.join(root, "approval-key"), value + "\n", { mode: 0o600 });
+    const calls = [];
+    function clipboard(name, args, options) {
+      calls.push(name);
+      assert.equal(args.includes(value), false);
+      assert.equal(options.input, value);
+      return { status: 0 };
+    }
+    await assert.rejects(() => copyLocalApprovalKey(root, "darwin", {}, clipboard, false), /local interactive/);
+    await assert.rejects(() => copyLocalApprovalKey(root, "darwin", { SSH_TTY: "test" }, clipboard, true), /local interactive/);
+    await copyLocalApprovalKey(root, "darwin", {}, clipboard, true);
+    assert.deepEqual(calls, ["/usr/bin/pbcopy"]);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

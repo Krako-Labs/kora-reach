@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -64,6 +64,8 @@ test("fresh private Mac Work setup verifies identity, OAuth, file I/O and capabi
     for (const file of ["package.json", "tsconfig.json"]) await cp(path.join(original, file), path.join(node, file));
     await symlink(path.join(original, "node_modules"), path.join(node, "node_modules"), "dir");
     await exec(process.execPath, [path.join(node, "node_modules/typescript/bin/tsc"), "-p", node]);
+
+    await cp(path.join(node, "src/staged-file.py"), path.join(node, "dist/src/staged-file.py"));
 
     // Only child processes resolve this synthetic name to the loopback TLS relay.
     const resolver = path.join(temporary, "resolver.cjs"), cert = path.join(temporary, "cert.pem");
@@ -134,6 +136,20 @@ d.lookup = (name, ...args) => lookup(name === "${host}" ? "127.0.0.1" : name, ..
         await call("write_file", { path: file, content });
         assert.equal((await call("read_file", { path: file })).content, content);
         assert.equal(await readFile(path.join(workspace, file), "utf8"), content);
+        const staged = await call("stage_new_file", { content });
+        const delivered = await call("deliver_staged_file", { destination: "delivered.txt", stagedName: path.basename(staged.path), sha256: staged.sha256 });
+        assert.equal(delivered.verified, true);
+        assert.equal(await readFile(path.join(workspace, "delivered.txt"), "utf8"), content);
+        // This fixture owns its compiled helper. An incomplete installation must stop before writing.
+        const asset = path.join(node, "dist/src/staged-file.py");
+        const names = (await readdir(workspace)).sort();
+        await rename(asset, asset + ".saved");
+        try {
+          const failure = await (await rpc("tools/call", { name: "stage_new_file", arguments: { content } }, token)).json();
+          assert.equal(failure.result.isError, true);
+          assert.match(failure.result.structuredContent.error, /packaged staged-file\.py/);
+          assert.deepEqual((await readdir(workspace)).sort(), names);
+        } finally { await rename(asset + ".saved", asset); }
         const repeated = await exec(process.execPath, args, { env });
         assert.match(repeated.stdout, /ready_for_registration/);
         assert.ok(repeated.stdout.includes("Expected node ID: " + first.node.id));

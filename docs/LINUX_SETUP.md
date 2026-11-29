@@ -85,7 +85,7 @@ The user-facing flow stays:
 
 **Your conversation → authenticated MCP → KORA Reach on Linux → results in the same conversation.**
 
-For a new file-only device, this command prepares the remote OAuth connection and a dedicated public Tailscale Funnel. It requires Tailscale sign-in and permission to use Funnel in your tailnet. On Ubuntu it can prepare the Tailscale package. On macOS install and sign in to Tailscale first. The Work wrapper checks the local device identity, authentication, console and file-only policy before publishing. It preserves an existing Serve route. If this device already hosts another service, use a dedicated HTTPS endpoint.
+In an interactive device terminal, `node scripts/setup-work.mjs` reuses a saved endpoint or asks once before publishing a new one. For an explicitly approved, noninteractive setup, this command prepares the remote OAuth connection and a dedicated public Tailscale Funnel. It requires Tailscale sign-in and permission to use Funnel in your tailnet. On Ubuntu it can prepare the Tailscale package. On macOS install and sign in to Tailscale first. The Work wrapper checks the local device identity, authentication, console and file-only policy before publishing. It preserves an existing Serve route. If this device already hosts another service, use a dedicated HTTPS endpoint.
 
 ~~~sh
 node scripts/setup-work.mjs --public-funnel
@@ -108,7 +108,7 @@ With `--with-tailscale`, Ubuntu 20.04, 22.04 and 24.04 can install the missing p
 Setup prepares OAuth, creates a device approval key, starts the Reach user service and checks the public MCP endpoint. It uses your existing tunnel. Omit `--with-tailscale` when your installation does not need a private recovery connection. Add `--allow-execution` only for devices where the service account should run shell commands. The prebuilt package also accepts `--no-install`.
 
 1. Follow the link in the setup output to [ChatGPT Plugins](https://chatgpt.com/plugins). Reuse the custom MCP entry if the endpoint is already registered. For a new device, select **+ → Add custom MCP server**, enter the server URL from setup, select **OAuth**, review, create and install.
-2. When the device approval form opens, enter the key stored in the private file shown by setup. Keep the key on the device and out of chat.
+2. When the device approval form opens, enter the key stored in the private file shown by setup. From a local terminal, `node scripts/setup-work.mjs --copy-approval-key` copies it to the device clipboard. For custom installation state, add the same `--state-dir`. Keep the key on the device and out of chat.
 3. In a new **Work** conversation, select the connection and ask it to run `reach_preflight`. Compare `node.id` with the value shown by setup. This identifies the machine that actually answered.
 
 If DNS or the tunnel is still starting, rerun the same command to check the existing installation. Setup preserves its settings and keys. For an older installation, use its existing connector and doctor. Local Codex configuration and desktop-only plugin packages do not complete the Work connection. [OpenAI's custom MCP quickstart](https://developers.openai.com/plugins/quickstart)
@@ -211,3 +211,6 @@ node scripts/setup-linux.mjs --mail-dir /srv/kora-workspace/mail-instance \
 ~~~
 
 Docker is required by the mail server, not by Reach. See `docs/NAS_MAIL_INTEGRATION.md` in the source checkout or combined package. Gulpy remains a separate product using the Reach runtime.
+
+
+Staging and final delivery require Python 3 with POSIX directory descriptor operations on macOS or Linux. If this helper is unavailable, Reach reports the missing dependency and keeps delivery pending.

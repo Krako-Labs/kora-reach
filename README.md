@@ -36,7 +36,9 @@
 
 ## Quick start
 
-**Connect a Mac or Ubuntu device to ChatGPT Work.** From this source checkout, run `npm run setup:work -- --chatgpt-url https://your-host.example/mcp` for an existing dedicated HTTPS route. To publish a new file-only device with Tailscale, use `npm run setup:work -- --public-funnel`. Follow the remote custom MCP link in the output, then verify the device from Work. [Work setup](docs/LINUX_SETUP.md#connect-web-chat)
+**Connect a Mac or Ubuntu device to ChatGPT Work.** From this source checkout, run `npm run setup:work` in a terminal on the device. It reuses a saved endpoint. For a new connection, you can approve a public Tailscale route for a restricted file workspace. If you already operate a dedicated HTTPS endpoint, pass `-- --chatgpt-url https://your-host.example/mcp`. Finish registration through the remote custom MCP link in the output and check the device ID from Work. [Work setup](docs/LINUX_SETUP.md#connect-web-chat)
+
+If you ask Work to do the setup, use “Connect this computer to this Work conversation with KORA Reach.” The first successful device check is an authenticated `reach_preflight` from Work with the expected node ID. Installing a desktop client package leaves this check pending.
 
 **1. Install the released CLI** — requires Node.js 22.12+ and Git.
 

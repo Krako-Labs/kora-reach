@@ -183,7 +183,7 @@ export async function setupLinux(args, context = {}) {
       if (report.chatgptWork?.serverUrl !== options.chatgptUrl) {
         throw Error("The existing installation has a different or unrecorded web endpoint. Keep its connector and run doctor-linux.mjs with its state directory.");
       }
-      if (options.requireTailscale && report.chatgptWork.tailscaleRequired && report.chatgptWork.tailscale !== "running") {
+      if (options.requireTailscale && report.chatgptWork.tailscale !== "running") {
         const recovery = (context.prepareTailscale ?? prepareTailscale)();
         if (recovery.status === "running") report = await doctorLinux(["--state-dir", options.stateDirectory], context.doctorContext);
         else Object.assign(report.chatgptWork, { tailscale: recovery.status, tailscaleAction: recovery.action });

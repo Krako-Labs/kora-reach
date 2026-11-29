@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createInterface } from "node:readline/promises";
 import { spawnSync } from "node:child_process";
 import { lstat } from "node:fs/promises";
 import os from "node:os";
@@ -10,6 +11,7 @@ import { prepareTailscale } from "./tailscale-status.mjs";
 
 const runTailscale = args => {
   const result = spawnSync("tailscale", args, { encoding: "utf8", timeout: 20000, maxBuffer: 256 * 1024 });
+  if (result.error?.code === "ENOENT") throw Error("Install Tailscale on this device, sign in, then rerun Work setup. https://tailscale.com/download");
   if (result.error || result.status !== 0) {
     throw Error("Tailscale could not complete " + args[0] + ". Check device sign-in and permission to use Funnel, then rerun this command.");
   }
@@ -54,15 +56,36 @@ async function savedSettings(stateDirectory) {
   } catch (error) { if (error.code === "ENOENT") return null; throw error; }
 }
 
+export async function copyLocalApprovalKey(state, platform = process.platform, env = process.env, run = spawnSync,
+  interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY)) {
+  if (!interactive || env.SSH_CONNECTION || env.SSH_TTY) throw Error("Copy the key in a local interactive terminal on the installed device.");
+  const settings = await savedSettings(state);
+  if (!settings?.chatgptUrl) throw Error("This installation has no remote Work approval key.");
+  const key = (await privateText(path.join(state, "approval-key"), 4096)).trim();
+  if (!/^[A-Za-z0-9_-]{32}$/.test(key)) throw Error("The local device approval key has an unexpected format.");
+  let tools;
+  if (platform === "darwin") tools = [["/usr/bin/pbcopy", []]];
+  else if (platform === "linux") tools = [
+    ...(env.WAYLAND_DISPLAY ? [["wl-copy", ["--paste-once"]]] : []),
+    ...(env.DISPLAY ? [["xclip", ["-selection", "clipboard", "-loops", "1"]]] : []),
+  ];
+  else tools = [];
+  for (const [name, args] of tools) {
+    const result = run(name, args, { input: key, timeout: 5000, stdio: ["pipe", "ignore", "ignore"] });
+    if (!result.error && result.status === 0) return;
+  }
+  throw Error("No local clipboard is available. Open the private approval-key file on this device.");
+}
+
 export async function setupWork(args) {
   if (!["darwin", "linux"].includes(process.platform)) throw Error("Work setup supports Linux and macOS.");
-  const usage = "node scripts/setup-work.mjs [--chatgpt-url https://your-host/mcp | --public-funnel] [--state-dir path] [--workspace path] [--port number] [--no-install] [--dry-run]";
-  if (args.includes("--help")) { console.log(usage); return; }
+  const usage = "node scripts/setup-work.mjs [--chatgpt-url https://your-host/mcp | --public-funnel] [--state-dir path] [--workspace path] [--port number] [--no-install] [--with-tailscale] [--dry-run]";
+  if (args.includes("--help")) { console.log(usage + "\nCopy the approval key locally: node scripts/setup-work.mjs --copy-approval-key [--state-dir path]"); return; }
   const values = new Map(), flags = new Set();
   for (let i = 0; i < args.length; i++) {
     const key = args[i];
     if (flags.has(key) || values.has(key)) throw Error("Duplicate option " + key);
-    if (["--public-funnel", "--dry-run", "--no-install"].includes(key)) { flags.add(key); continue; }
+    if (["--public-funnel", "--dry-run", "--no-install", "--with-tailscale", "--copy-approval-key"].includes(key)) { flags.add(key); continue; }
     if (!["--chatgpt-url", "--state-dir", "--workspace", "--port"].includes(key)) throw Error(usage);
     const value = args[++i];
     if (!value || value.startsWith("--") || /[\0\r\n]/.test(value)) throw Error("Missing or invalid value for " + key);
@@ -71,12 +94,26 @@ export async function setupWork(args) {
   }
   const linux = process.platform === "linux";
   const stateDir = values.get("--state-dir") ?? path.join(os.homedir(), ".local/share", linux ? "kora-reach-linux" : "kora-reach");
+  if (flags.has("--copy-approval-key")) {
+    if (flags.size !== 1 || [...values.keys()].some(key => key !== "--state-dir")) throw Error("Use --copy-approval-key on its own, optionally with --state-dir.");
+    await copyLocalApprovalKey(stateDir);
+    console.log("Device approval key copied to this device’s clipboard.");
+    return;
+  }
   const saved = await savedSettings(stateDir);
-  const publish = flags.has("--public-funnel");
+  let publish = flags.has("--public-funnel");
   if (values.has("--chatgpt-url") && publish) throw Error("Choose the existing HTTPS endpoint or a new public Funnel.");
   let endpoint = values.get("--chatgpt-url") || saved?.chatgptUrl;
   if (endpoint) endpoint = workEndpoint(endpoint);
   if (saved && !saved.chatgptUrl) throw Error("This installation already uses another connection. Its credentials have been preserved. Use its existing connector or set up a separate device installation.");
+  if (!endpoint && !publish && !flags.has("--dry-run") && process.stdin.isTTY && process.stdout.isTTY) {
+    const terminal = createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const answer = await terminal.question("Connect this device to Work using a public Tailscale HTTPS endpoint? Reach will restrict access to approved workspace files and require OAuth. On Ubuntu, setup may install Tailscale. [y/N] ");
+      if (!/^y(es)?$/i.test(answer.trim())) { console.log("No endpoint was created."); return; }
+      publish = true;
+    } finally { terminal.close(); }
+  }
   if (publish) {
     if (flags.has("--dry-run") && !endpoint) { console.log("Dry run: prepare Tailscale, require device sign-in, configure remote OAuth, verify the local node, then publish its HTTPS Funnel."); return; }
     if (linux && !flags.has("--dry-run")) {
@@ -93,7 +130,8 @@ export async function setupWork(args) {
   const pass = ["--chatgpt-url", endpoint];
   for (const [key, value] of values) if (key !== "--chatgpt-url") pass.push(key, value);
   for (const key of ["--dry-run", "--no-install"]) if (flags.has(key)) pass.push(key);
-  if (publish) pass.push(linux ? "--with-tailscale" : "--file-only");
+  if (!linux && flags.has("--with-tailscale")) throw Error("--with-tailscale manages Ubuntu private recovery. On this Mac, use the installed Tailscale app.");
+  if (publish || flags.has("--with-tailscale")) pass.push(linux ? "--with-tailscale" : "--file-only");
   const installed = spawnSync(process.execPath, [installer, ...pass], { encoding: "utf8", stdio: ["inherit", "pipe", "pipe"] });
   if (installed.error) throw Error("Could not start the device installer.");
   if (flags.has("--dry-run")) {
@@ -121,9 +159,16 @@ export async function setupWork(args) {
   const verified = await awaitWorkRoute(report, doctor);
   if (verified.status !== "pass") throw Error(verified.warnings.join(" ") || "The public HTTPS route is pending.");
   const web = verified.chatgptWork;
+  if (linux) {
+    console.log("Private recovery (Tailscale): " + web.tailscale);
+    if (web.tailscale === "needs_login") console.log("On this device, sign in to Tailscale to finish private recovery.");
+    else if (web.tailscale !== "running") console.log(flags.has("--with-tailscale") ?
+      "Check administrator access and the Tailscale service on this device. The primary HTTPS route is ready." :
+      "To prepare private recovery on Ubuntu, rerun Work setup with --with-tailscale.");
+  }
   console.log(web.registration + "\n" + web.pluginsUrl + "\nServer URL: " + endpoint +
     "\nAuthentication: OAuth\nDevice approval key file: " + path.join(stateDir, "approval-key") +
-    "\n" + web.verification + "\nExpected node ID: " + web.expectedNodeId);
+    "\nTo copy the key privately, run this command locally with --copy-approval-key and the same --state-dir.\n" + web.verification + "\nExpected node ID: " + web.expectedNodeId);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

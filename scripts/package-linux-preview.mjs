@@ -11,8 +11,8 @@ import { fileURLToPath } from "node:url";
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const codeExtension = /\.(?:js|mjs|cjs)$/;
-const sourceExtension = /\.(?:ts|js|mjs|cjs|jxa|swift|html|css|svg|png|ico|woff2?|ttf)$/;
-const builtExtension = /\.(?:js|mjs|cjs|json|map|ts|html|css|svg|png|ico|woff2?|ttf)$/;
+const sourceExtension = /^(?:apps\/reach-node\/src\/staged-file\.py)$|\.(?:ts|js|mjs|cjs|jxa|swift|html|css|svg|png|ico|woff2?|ttf)$/;
+const builtExtension = /^(?:apps\/reach-node\/dist\/src\/staged-file\.py)$|\.(?:js|mjs|cjs|json|map|ts|html|css|svg|png|ico|woff2?|ttf)$/;
 
 export function parsePreviewArgs(args) {
   const values = new Map();
@@ -135,6 +135,11 @@ export async function collectPreviewInputs(root, { withMail = false } = {}) {
   const compiled = await listFiles(root, "apps/reach-node/dist/src", builtExtension);
   await requireFile(root, "apps/reach-node/dist/src/server.js");
   await requireFile(root, "apps/reach-node/dist/src/reach-runner.mjs");
+  const stagedAsset = "apps/reach-node/dist/src/staged-file.py";
+  await requireFile(root, stagedAsset);
+  if (!(await readFile(path.join(root, stagedAsset))).equals(await readFile(path.join(root, "apps/reach-node/src/staged-file.py")))) {
+    throw Error("The compiled staged-file.py differs from its source. Rebuild the server distribution.");
+  }
   await requireFile(root, "apps/reach-node/dist/src/mail-tools.js");
   for (const relative of compiled) {
     const local = relative.slice("apps/reach-node/dist/src/".length);

@@ -44,3 +44,12 @@ it("retains a conflicting destination and refuses changed staged content", async
   await expect(deliverStagedFile(files, name, "new.txt", String(receipt.sha256), 4096)).rejects.toThrow(/differs/);
   expect(await readdir(workspace)).not.toContain("new.txt");
 });
+
+it("stages and verifies an empty file through an approved nested destination directory", async () => {
+  await mkdir(path.join(workspace, "nested"));
+  const receipt = await files.stageNewFile("", "base64");
+  const output = await deliverStagedFile(files, path.basename(String(receipt.path)), "nested/empty.bin", String(receipt.sha256), 4096);
+  expect(output).toMatchObject({ status: "delivered", bytes: 0, verified: true, existing: false });
+  expect((await readFile(path.join(workspace, "nested/empty.bin"))).length).toBe(0);
+  expect(await readdir(path.join(workspace, "nested"))).toEqual(["empty.bin"]);
+});
