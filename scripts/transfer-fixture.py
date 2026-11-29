@@ -77,6 +77,29 @@ def create(root, proof):
                               if "hardlink_to" not in info)}
 
 
+def physical10(root, proof):
+    if os.path.lexists(root) or os.path.lexists(proof) or root.resolve() in proof.resolve().parents:
+        raise ValueError("Use a new data directory and a separate, new proof file.")
+    root.mkdir(mode=0o700)
+    (root / "한글").mkdir()
+    sizes = [("000-base.bin", 512_000_000), ("한글/자료.bin", 9_487_987_200)]
+    sizes.extend((f"한글/item-{i:03}.txt", 100) for i in range(128))
+    expected = {"files": {}, "directories": ["한글"], "links": {}}
+    block = 4 * 1024**2
+    for name, size in sizes:
+        h = hashlib.sha256()
+        with (root / name).open("xb") as out:
+            for offset in range(0, size, block):
+                data = hashlib.shake_256(f"{name}/{offset}".encode()).digest(min(block, size - offset))
+                out.write(data)
+                h.update(data)
+        expected["files"][name] = {"sha256": h.hexdigest(), "size": size}
+    with proof.open("x") as out:
+        json.dump(expected, out, ensure_ascii=True)
+    return {"entries": 131, "logicalBytes": sum(size for _, size in sizes),
+            "allocatedBytes": sum((root / name).stat().st_blocks * 512 for name, _ in sizes)}
+
+
 def verify(root, proof):
     expected = json.loads(proof.read_text())
     actual = {}
@@ -179,12 +202,12 @@ def audit_ext4(image, proof):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("sparse100", "audit", "audit-ext4"))
+    parser.add_argument("action", choices=("physical10", "sparse100", "audit", "audit-ext4"))
     parser.add_argument("tree", type=Path)
     parser.add_argument("proof", type=Path)
     args = parser.parse_args()
     try:
-        actions = {"sparse100": create, "audit": verify, "audit-ext4": audit_ext4}
+        actions = {"physical10": physical10, "sparse100": create, "audit": verify, "audit-ext4": audit_ext4}
         print(json.dumps(actions[args.action](args.tree, args.proof)))
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
