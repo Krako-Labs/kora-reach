@@ -22,6 +22,7 @@
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#verified-example">Real example</a> ·
+  <a href="#verified-folder-transfers">Folder transfers</a> ·
   <a href="#capabilities-and-status">Capabilities</a> ·
   <a href="#web-chat-as-the-last-mile-ui">Web Chat architecture</a> ·
   <a href="#chatgpt-and-mac-setup">Connect a Mac</a> ·
@@ -171,6 +172,27 @@ Then follow the [Mac installation guide](docs/PHASE_A_INSTALL.md) for the actual
 The default service is local-only. ChatGPT in the cloud needs an approved, authenticated HTTPS MCP endpoint or supported secure tunnel. macOS Accessibility, Screen Recording, website login, and an unlocked desktop can require user approval.
 
 **Persistent Goals have a narrow scope:** a Goal can track an existing approved detached job, survive a Node restart, and record verified file output. This does **not** mean Reach can plan any future task on its own.
+
+<br />
+
+## Verified folder transfers
+
+Folder transfer is a [source preview in PR #7](https://github.com/Krako-Labs/kora-reach/pull/7). On macOS or Linux, use Git, Node.js 22.12+, Python 3.9+ and rsync 3. Run the preview directly from its checkout:
+
+```bash
+git clone --single-branch --branch feat/resumable-folder-transfer https://github.com/Krako-Labs/kora-reach.git kora-reach-transfer
+cd kora-reach-transfer
+node ./bin/kora.js transfer --help
+```
+
+Replace `../source` with your folder. Choose two new private directories outside it, one for the backup job and one for the restore.
+
+```bash
+node ./bin/kora.js transfer copy ../source ../backup-job
+node ./bin/kora.js transfer restore ../backup-job ../restore-job
+```
+
+Repeat the same copy command after an interruption. Reach reuses the job and verifies its contents. The restored files are under `../restore-job/data`. [SSH setup, supported metadata and verification](docs/FOLDER_TRANSFERS.md)
 
 <br />
 
