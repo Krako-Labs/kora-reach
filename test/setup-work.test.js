@@ -35,6 +35,17 @@ test("the Work installer preserves other routes and stops on a device identity c
   assert.throws(() => publishFunnel(endpoint, 0, f.run), /Invalid local port/);
   assert.equal(f.actions.some(a => a[0] === "funnel"), false);
 });
+test("an interrupted Funnel publication tells the operator how to resume the same installation", () => {
+  for (const failure of ["approval", "pending"]) {
+    const f = fixture(null);
+    const run = args => {
+      if (args[0] !== "funnel") return f.run(args);
+      if (failure === "approval") throw Error("Device approval required.");
+      return "";
+    };
+    assert.throws(() => publishFunnel(endpoint, 3241, run), /rerun Work setup with --public-funnel.*same --state-dir/);
+  }
+});
 test("an unavailable Tailscale session cannot provide a public endpoint", () => {
   assert.throws(() => funnelEndpoint(() => JSON.stringify({ BackendState: "NeedsLogin" })), /sign-in/);
 });

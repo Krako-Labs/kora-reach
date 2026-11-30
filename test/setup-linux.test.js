@@ -82,6 +82,15 @@ test("web setup prepares a repeatable OAuth launcher and keeps credentials separ
     const repeat = await setupLinux(args, context);
     assert.equal(repeat.operation, "existing_installation_checked");
     assert.equal(repeat.diagnostic, "fail"); // The fixture has no running node.
+    const alternateHome = path.join(f.temporary, "resume-home");
+    await mkdir(alternateHome);
+    await symlink(f.state, path.join(alternateHome, "KORA-Workspace"), "dir");
+    const reused = await setupLinux(args, { ...context, homeDirectory: alternateHome });
+    assert.equal(reused.operation, "existing_installation_checked");
+    const portIndex = args.indexOf("--port") + 1;
+    const otherPort = args.with(portIndex, String(f.port === 65535 ? f.port - 1 : f.port + 1));
+    await assert.rejects(setupLinux(otherPort, context), /saved port/);
+    await assert.rejects(setupLinux([...args, "--workspace", f.workspace], context), /saved workspace/);
     assert.equal((await readFile(info.chatgptWork.approvalKeyFile, "utf8")).trim(), key);
     await assert.rejects(setupLinux([...args.slice(0, 1), "https://other.example", ...args.slice(2)], context), /different or unrecorded/);
   } finally { await rm(f.temporary, { recursive: true, force: true }); }

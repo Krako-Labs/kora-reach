@@ -92,7 +92,14 @@ d.lookup = (name, ...args) => lookup(name === "${host}" ? "127.0.0.1" : name, ..
       const port = await listen(reservation);
       await close(reservation);
       const base = "http://127.0.0.1:" + port;
+      let pendingRouteProbes = 0;
       const relay = https.createServer({ key: await readFile(key), cert: await readFile(cert) }, (incoming, outgoing) => {
+        if (pendingRouteProbes > 0 && incoming.url === "/.well-known/oauth-protected-resource/mcp") {
+          pendingRouteProbes--;
+          outgoing.writeHead(404);
+          outgoing.end();
+          return;
+        }
         const forward = http.request(base + incoming.url, { method: incoming.method, headers: incoming.headers }, response => {
           outgoing.writeHead(response.statusCode, response.headers);
           response.pipe(outgoing);
@@ -160,9 +167,52 @@ d.lookup = (name, ...args) => lookup(name === "${host}" ? "127.0.0.1" : name, ..
         const repeated = await exec(process.execPath, args, { env });
         assert.match(repeated.stdout, /ready_for_registration/);
         assert.ok(repeated.stdout.includes("Expected node ID: " + first.node.id));
-        const wrapper = await exec(process.execPath, [path.join(scripts, "setup-work.mjs"), "--state-dir", state], { env });
+        const wrapperArgs = [path.join(scripts, "setup-work.mjs"), "--state-dir", state];
+        // The installer's initial HTTPS probe can precede publication. The wrapper rechecks the same node.
+        pendingRouteProbes = 1;
+        const wrapper = await exec(process.execPath, [...wrapperArgs, "--workspace", workspace, "--port", String(port)], { env });
+        assert.equal(pendingRouteProbes, 0);
         assert.ok(wrapper.stdout.includes("Server URL: " + endpoint));
         assert.ok(wrapper.stdout.includes("Expected node ID: " + first.node.id));
+        // With no explicit workspace, a rerun must inspect the saved workspace, not today's home default.
+        const alternateHome = path.join(temporary, profile + "-resume-home");
+        await mkdir(alternateHome);
+        await symlink(state, path.join(alternateHome, "KORA-Workspace"), "dir");
+        const reused = await exec(process.execPath, wrapperArgs, { env: { ...env, HOME: alternateHome } });
+        assert.ok(reused.stdout.includes("Expected node ID: " + first.node.id));
+        for (const [option, requested] of [
+          ["--port", "1"], ["--port", String(port === 65535 ? port - 1 : port + 1)],
+          ["--workspace", path.join(temporary, "missing")], ["--workspace", temporary],
+        ]) {
+          await assert.rejects(exec(process.execPath, [...wrapperArgs, option, requested], { env }), error => {
+            assert.equal(error.code, 1);
+            assert.ok(error.stderr.includes(option));
+            assert.ok(!error.stdout.includes("Expected node ID:"));
+            return true;
+          });
+        }
+        // A disconnected workspace must not yield a ready result from the still-running node.
+        await rename(workspace, workspace + ".offline");
+        try {
+          await assert.rejects(exec(process.execPath, wrapperArgs, { env }), error => {
+            assert.equal(error.code, 1);
+            assert.match(error.stderr, /--workspace must be an existing directory/);
+            assert.ok(!error.stdout.includes("Expected node ID:"));
+            return true;
+          });
+        } finally { await rename(workspace + ".offline", workspace); }
+        // Simulate a failed installer with the old healthy node still at the same URL.
+        const installerPath = path.join(scripts, "setup-mac.mjs");
+        const installerSource = await readFile(installerPath);
+        try {
+          await writeFile(installerPath, 'console.error("Device installer failed"); process.exitCode = 1;');
+          await assert.rejects(exec(process.execPath, wrapperArgs, { env }), error => {
+            assert.equal(error.code, 1);
+            assert.match(error.stderr, /Device installer failed/);
+            assert.ok(!error.stdout.includes("Expected node ID:"));
+            return true;
+          });
+        } finally { await writeFile(installerPath, installerSource); }
         assert.deepEqual(await hashes(), before);
         assert.equal((await preflight()).node.id, first.node.id);
       } finally {

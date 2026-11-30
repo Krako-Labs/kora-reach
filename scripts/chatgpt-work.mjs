@@ -1,4 +1,30 @@
 import path from "node:path";
+import { stat } from "node:fs/promises";
+
+// Only a verified local installation waiting on its HTTPS route may proceed to route setup.
+export const WORK_ROUTE_PENDING_EXIT = 2;
+
+export async function validateWorkOptions(saved, workspace, port) {
+  if (port !== undefined) {
+    if (!/^\d+$/.test(String(port)) || Number(port) < 1025 || Number(port) > 65535) {
+      throw Error("--port must be an integer between 1025 and 65535.");
+    }
+    if (saved && saved.port !== Number(port)) {
+      throw Error("The requested --port differs from this installation's saved port. Rerun with the saved port or omit --port.");
+    }
+  }
+  if (workspace !== undefined && saved && saved.workspace !== path.resolve(workspace)) {
+    throw Error("The requested --workspace differs from this installation's saved workspace. Rerun with the saved workspace or omit --workspace.");
+  }
+  const selectedWorkspace = workspace ?? saved?.workspace;
+  if (selectedWorkspace !== undefined) {
+    const entry = await stat(selectedWorkspace).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!entry?.isDirectory()) throw Error("The selected --workspace must be an existing directory.");
+  }
+}
+
 // The Work client connects to a remote, OAuth-protected MCP server.
 export function workEndpoint(value) {
   let url;

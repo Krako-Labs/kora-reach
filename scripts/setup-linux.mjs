@@ -9,9 +9,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { workEndpoint, workHandoff, oauthLauncherEnvironment, waitForLocalListener } from "./chatgpt-work.mjs";
+import { workEndpoint, workHandoff, oauthLauncherEnvironment, waitForLocalListener, validateWorkOptions, WORK_ROUTE_PENDING_EXIT } from "./chatgpt-work.mjs";
 import { checkTailscale, prepareTailscale } from "./tailscale-status.mjs";
-import { doctorLinux } from "./doctor-linux.mjs";
+import { doctorLinux, savedSettings } from "./doctor-linux.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const valueFlags = new Set(["--workspace", "--state-dir", "--port", "--service", "--mail-dir", "--chatgpt-url"]);
@@ -176,9 +176,13 @@ export async function setupLinux(args, context = {}) {
   if (!existsSync(path.join(nodeDirectory, "package-lock.json"))) throw Error("Run setup from a complete Reach package.");
   const launcher = path.join(options.stateDirectory, "start.sh");
   const unitPath = path.join(homeDirectory, ".config/systemd/user/kora-reach.service");
-  await validateSeparateState(options.workspace, options.stateDirectory);
-  if (await pathExists(options.stateDirectory)) {
+  const existing = await pathExists(options.stateDirectory);
+  const saved = existing && options.chatgptUrl ? await savedSettings(options.stateDirectory) : null;
+  const selectedWorkspace = options.customWorkspace ? options.workspace : saved?.workspace ?? options.workspace;
+  await validateSeparateState(selectedWorkspace, options.stateDirectory);
+  if (existing) {
     if (options.chatgptUrl && !options.dryRun) {
+      await validateWorkOptions(saved, options.customWorkspace ? options.workspace : undefined, args.includes("--port") ? options.port : undefined);
       let report = await doctorLinux(["--state-dir", options.stateDirectory], context.doctorContext);
       if (report.chatgptWork?.serverUrl !== options.chatgptUrl) {
         throw Error("The existing installation has a different or unrecorded web endpoint. Keep its connector and run doctor-linux.mjs with its state directory.");
@@ -324,7 +328,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     .then(result => {
       if (result.chatgptWork) console.log(formatWorkSetup(result));
       else console.log(JSON.stringify(result, null, 2));
-      if (result.diagnostic === "fail" || result.chatgptWork?.route.status === "pending") process.exitCode = 1;
+      if (result.chatgptWork?.route.status === "pending") process.exitCode = WORK_ROUTE_PENDING_EXIT;
+      else if (result.diagnostic === "fail") {
+        console.error((result.warnings || []).join(" "));
+        process.exitCode = 1;
+      }
     })
     .catch(error => { console.error("KORA Linux setup: " + error.message); process.exitCode = 1; });
 }

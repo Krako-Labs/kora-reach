@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The listener stays on loopback for both local use and remote OAuth.
-import { workEndpoint, oauthLauncherEnvironment, waitForLocalListener } from "./chatgpt-work.mjs";
-import { doctorMacWork } from "./doctor-linux.mjs";
+import { workEndpoint, oauthLauncherEnvironment, waitForLocalListener, validateWorkOptions, WORK_ROUTE_PENDING_EXIT } from "./chatgpt-work.mjs";
+import { doctorMacWork, savedSettings } from "./doctor-linux.mjs";
 import { validateSeparateState, checkPort } from "./setup-linux.mjs";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -46,15 +46,19 @@ async function main() {
   if (!Number.isInteger(port) || port < 1025 || port > 65535) throw Error("Invalid port.");
   if (!existsSync(nodeDir)) throw Error("Run from a complete KORA Reach Git checkout.");
   if (!["user", "none"].includes(service)) throw Error("Choose --service user or none.");
-  await validateSeparateState(workspace, state);
   const customWorkspace = args.includes("--workspace");
-  if (existsSync(workspace) && !(await stat(workspace)).isDirectory()) throw Error("Workspace is not a directory.");
-  if (!existsSync(workspace) && customWorkspace) throw Error("Custom workspace not found: " + workspace);
-  if (endpoint && existsSync(path.join(state, "settings.json"))) {
+  const saved = endpoint ? await savedSettings(state) : null;
+  const selectedWorkspace = customWorkspace ? workspace : saved?.workspace ?? workspace;
+  await validateSeparateState(selectedWorkspace, state);
+  if (saved) {
+    if (saved.chatgptUrl !== endpoint) throw Error("The existing installation has a different registered endpoint.");
+    await validateWorkOptions(saved, customWorkspace ? workspace : undefined, args.includes("--port") ? port : undefined);
     if (dry) { console.log("Existing device. DRY RUN: no changes."); return; }
     await showWorkStatus();
     return;
   }
+  if (existsSync(workspace) && !(await stat(workspace)).isDirectory()) throw Error("Workspace is not a directory.");
+  if (!existsSync(workspace) && customWorkspace) throw Error("Custom workspace not found: " + workspace);
   if (existsSync(state) || (service === "user" && existsSync(plistPath))) {
     throw Error("KORA Reach is already configured. Setup will not overwrite it.");
   }
@@ -145,6 +149,11 @@ async function showWorkStatus(starting = false) {
   const web = report.chatgptWork;
   if (!web || web.serverUrl !== endpoint) throw Error("An existing installation has different settings. Its credentials and registration have been preserved.");
   console.log("Work route: " + web.route.status);
+  if (web.route.status === "pending") {
+    console.error(report.warnings.join(" "));
+    process.exitCode = WORK_ROUTE_PENDING_EXIT;
+    return;
+  }
   if (report.status !== "pass") throw Error(report.warnings.join(" "));
   console.log(web.registration + "\n" + web.pluginsUrl + "\nServer URL: " + web.serverUrl +
     "\nAuthentication: OAuth\nDevice approval key file: " + path.join(state, "approval-key") +

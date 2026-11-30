@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline/promises";
 import { spawnSync } from "node:child_process";
-import { lstat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { doctorLinux, doctorMacWork, privateText } from "./doctor-linux.mjs";
-import { awaitWorkRoute, workEndpoint } from "./chatgpt-work.mjs";
+import { doctorLinux, doctorMacWork, privateText, savedSettings } from "./doctor-linux.mjs";
+import { awaitWorkRoute, workEndpoint, validateWorkOptions, WORK_ROUTE_PENDING_EXIT } from "./chatgpt-work.mjs";
 import { prepareTailscale } from "./tailscale-status.mjs";
 
 const runTailscale = args => {
@@ -40,20 +39,13 @@ export function publishFunnel(endpoint, port, run = runTailscale) {
   if (matches(current)) return "reused";
   // A new Funnel is allowed only on a device with an empty Serve configuration.
   if (current !== null && (typeof current !== "object" || Array.isArray(current) || Object.keys(current).length)) throw Error("This device already serves another route. Keep that route and supply a dedicated HTTPS endpoint.");
-  run(["funnel", "--bg", "--https=443", proxy]);
-  if (!matches(state())) throw Error("The new Funnel route is awaiting Tailscale confirmation.");
-  return "configured";
-}
-
-async function savedSettings(stateDirectory) {
   try {
-    const filename = path.join(stateDirectory, "settings.json");
-    const directory = await lstat(stateDirectory);
-    if (!directory.isDirectory() || directory.mode & 0o077 || directory.uid !== process.getuid()) {
-      throw Error("The local installation settings must be private and owned by the current user.");
-    }
-    return JSON.parse(await privateText(filename, 65536));
-  } catch (error) { if (error.code === "ENOENT") return null; throw error; }
+    run(["funnel", "--bg", "--https=443", proxy]);
+    if (!matches(state())) throw Error("The new Funnel route is awaiting Tailscale confirmation.");
+  } catch (error) {
+    throw Error(error.message + " After Tailscale sign-in or approval, rerun Work setup with --public-funnel. Use the same --state-dir if you selected one.");
+  }
+  return "configured";
 }
 
 export async function copyLocalApprovalKey(state, platform = process.platform, env = process.env, run = spawnSync,
@@ -101,6 +93,7 @@ export async function setupWork(args) {
     return;
   }
   const saved = await savedSettings(stateDir);
+  await validateWorkOptions(saved, values.get("--workspace"), values.get("--port"));
   let publish = flags.has("--public-funnel");
   if (values.has("--chatgpt-url") && publish) throw Error("Choose the existing HTTPS endpoint or a new public Funnel.");
   let endpoint = values.get("--chatgpt-url") || saved?.chatgptUrl;
@@ -138,6 +131,9 @@ export async function setupWork(args) {
     process.stdout.write(installed.stdout ?? "");
     if (installed.status !== 0) throw Error(installed.stderr.trim() || "Dry run failed.");
     return;
+  }
+  if (installed.status !== 0 && installed.status !== WORK_ROUTE_PENDING_EXIT) {
+    throw Error(installed.stderr?.trim() || "The device installer failed before it verified the configuration.");
   }
   const config = await savedSettings(stateDir);
   if (!config || config.chatgptUrl !== endpoint) throw Error(installed.stderr.trim() || "Local OAuth setup is incomplete.");

@@ -45,6 +45,18 @@ export async function privateText(filename, maximum) {
   } finally { await file.close(); }
 }
 
+export async function savedSettings(stateDirectory) {
+  try {
+    const filename = path.join(stateDirectory, "settings.json");
+    const directory = await lstat(stateDirectory);
+    if (!directory.isDirectory() || directory.mode & 0o077 ||
+        (typeof process.getuid === "function" && directory.uid !== process.getuid())) {
+      throw Error("The local installation settings must be private and owned by the current user.");
+    }
+    return JSON.parse(await privateText(filename, 65536));
+  } catch (error) { if (error.code === "ENOENT") return null; throw error; }
+}
+
 async function requestJson(url, init, timeoutMs) {
   const response = await fetch(url, {
     ...init, signal: AbortSignal.timeout(timeoutMs), redirect: "error",
@@ -129,10 +141,8 @@ async function inspectInstalledNode(args, context, profile, platform) {
   };
   let settings, policy, token;
   try {
-    const state = await lstat(options.stateDirectory);
-    if (!state.isDirectory() || state.isSymbolicLink() || state.mode & 0o077 ||
-        (typeof process.getuid === "function" && state.uid !== process.getuid())) throw Error("Unsafe state");
-    settings = JSON.parse(await privateText(path.join(options.stateDirectory, "settings.json"), 65536));
+    settings = await savedSettings(options.stateDirectory);
+    if (!settings) throw Error("Missing local settings");
     policy = JSON.parse(await privateText(path.join(options.stateDirectory, "policy.json"), 65536));
     token = (await privateText(path.join(options.stateDirectory, "mcp-token"), 4096)).trim();
     if (profile === "from_settings" && ["desktop", "server"].includes(settings.capabilityProfile)) profile = settings.capabilityProfile;
