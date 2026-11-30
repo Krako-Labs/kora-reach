@@ -6,7 +6,7 @@
 
 <p align="center">Your web chat stays the interface. KORA Reach handles approved work on your computers and returns verified results.</p>
 
-<p align="center">The CLI is released today. Authenticated ChatGPT-to-Mac control is a developer preview.</p>
+<p align="center">The released local CLI is v0.2.0. Remote device control is a developer preview.</p>
 
 <p align="center">
   <a href="https://github.com/Krako-Labs/kora-reach/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/CLI-v0.2.0-1769AA?style=flat-square" alt="Released CLI v0.2.0" /></a>
@@ -29,6 +29,11 @@
 </p>
 
 <br />
+
+**Try the source previews**
+
+- [Connect ChatGPT Work to your Mac or Ubuntu device](https://github.com/Krako-Labs/kora-reach/blob/711b3a93f7098b71ba8e575ad259f4cc941af8b3/README.md#connect-chatgpt-work-to-your-device). The installer guides you to the remote custom MCP connection and shows which device should answer. [Troubleshoot repeated upload prompts](https://github.com/Krako-Labs/kora-reach/blob/711b3a93f7098b71ba8e575ad259f4cc941af8b3/docs/CHATGPT_FIRST_MCP.md#repeated-browser-upload-prompts).
+- [Copy, resume and restore a folder](https://github.com/Krako-Labs/kora-reach/blob/f067a48d3ef2f18c78a8df241acb0646217f0bea/README.md#verified-folder-transfers). Run the preview alongside the released CLI and verify the restored files.
 
 **Why start in Web Chat?** You already have a conversation with an AI assistant. Keep that conversation for reasoning, approvals, and results; send authorized computer actions through KORA Reach instead of starting a separate coding-agent session for every routine step. **Mac control via ChatGPT MCP is still a developer preview.**
 
