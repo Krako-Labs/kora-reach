@@ -32,7 +32,7 @@ Both steps are required by default. When the target app is healthy, `app` verifi
 
 Save the response's `resume` descriptor **together with the host connector that returned it**. In the next conversation, use that connector, tool name, goal ID and expected node ID. Reach checks the device and the current authenticated grant, then rechecks live evidence. A wrong device returns `wrong_node` without starting a step. For live observations, `reach_goal_check` can read an existing goal without updating its checkpoint or changing a browser setting. A save or an active browser refresh uses `reach_goal_reconcile` under the current grant. Follow the returned next action when a passive check cannot establish the current session. The older `reach_goal_status` tool tracks existing local jobs.
 
-The ledger records observation times and scope identifiers. The request's refusal report stays separate from device observations. A past success can identify where to look. A new observation establishes what the device or site currently permits.
+The ledger records observation times and scope identifiers. The request's refusal report stays separate from device observations. A past success can identify where to look. A passive `browser_observe` result establishes which enrolled account and outcome markers are visible in that tab. For a browser save, Reach also requests the enrolled page again and checks the persisted value. A service login or end-user authorization requires its own acceptance check.
 
 <br />
 
