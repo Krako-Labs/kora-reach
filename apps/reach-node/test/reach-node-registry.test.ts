@@ -20,7 +20,10 @@ describe("ReachNodeRegistry", () => {
       KRAKO_REACH_STATE_DIR: stateDirectory,
       KRAKO_REACH_NODE_NAME: "MSM2-1",
     }, root);
-    const first = await ReachNodeRegistry.open(firstConfig);
+    const concurrent = await Promise.all(Array.from({ length: 4 }, () => ReachNodeRegistry.open(firstConfig)));
+    const first = concurrent[0]!;
+    expect(new Set(concurrent.map(node => node.identity().id)).size).toBe(1);
+    expect((await stat(stateDirectory)).mode & 0o777).toBe(0o700);
     const secondConfig = loadConfig({
       MCP_AUTH_TOKEN: "secret",
       KRAKO_REACH_STATE_DIR: stateDirectory,

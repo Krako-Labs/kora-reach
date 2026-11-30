@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
-import { mkdir, mkdtemp, open, lstat, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, open, lstat, readdir, readFile, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,7 @@ import type { McpServices } from "./mcp-server.js";
 import type { AppConfig } from "./config.js";
 import { atomicJson, durableExclusiveClaim, durableLink, syncDirectory } from "./reach-durability.js";
 import { FileEvidence } from "./file-evidence.js";
+import { ControlError, externalUploadHandoff } from "./control-errors.js";
 import { locateKoraCli } from "./kora-tools.js";
 import { errorResult, imageResult, runAuditedTool } from "./tool-result.js";
 
@@ -60,9 +61,11 @@ const plan = z.object({
 });
 type Plan = z.infer<typeof plan>;
 type Target = Plan["target"];
+type Inspection = { status: string; attempts: string[]; route?: "cdp" | "ax"; tab?: string; ref?: string; pid?: number };
 type Native = {
   status: string;
   matched?: number;
+  accountMatched?: boolean;
   controls?: string[];
   windows?: Array<{ title: string; pid: number }>;
   pid?: number;
@@ -71,6 +74,22 @@ type Native = {
 const codeIs = (e: unknown, code: string) => (e as NodeJS.ErrnoException)?.code === code;
 const frameDigest = (f: {data: Buffer; id: number; pid?: number}) =>
   createHash("sha256").update(`${f.id}:${f.pid}:`).update(f.data).digest("hex");
+
+// Only observations may use this retry. A lost response to an input is ambiguous.
+async function retryObservation<T>(route: string, attempts: string[], observe: () => Promise<T>) {
+  try {
+    return await observe();
+  } catch (error) {
+    const e = error as { code?: string; message?: string; name?: string; killed?: boolean };
+    const transient = ["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EPIPE", "CDP_UNAVAILABLE",
+      "ACTION_TIMEOUT"].includes(e?.code ?? "") || e?.killed || e?.name === "TimeoutError" ||
+      /\b(?:ECONN(?:RESET|REFUSED)|ETIMEDOUT)\b|browser has been closed|connection (?:was )?closed/i.test(e?.message ?? "");
+    if (!transient) throw error;
+    attempts.push(route + "_retry");
+    await new Promise(resolve => setTimeout(resolve, 200));
+    return await observe();
+  }
+}
 
 function swift(helper: string, args: string[], timeout: number) {
   const compiled = path.join(assets, helper + "-" + process.arch);
@@ -86,7 +105,7 @@ async function native(mode: string, t: Target, name: string, expectedPid?: numbe
   if (process.platform !== "darwin") return { status: "native_unavailable" };
   const { stdout } = await swift(
     "window-control",
-    [mode, t.bundle, t.title, t.origin ?? "", name, String(expectedPid ?? 0)],
+    [mode, t.bundle, t.title, t.origin ?? "", name, String(expectedPid ?? 0), ...(t.accountControl ? [t.accountControl] : [])],
     18000,
   );
   return JSON.parse(stdout);
@@ -122,19 +141,35 @@ export function registerControlWorkflow(
     {
       annotations: readOnly,
       description:
-        "Find matching real Mac windows and existing Chrome or Safari tabs before choosing a route. No browser is started.",
+        "Find matching windows and tabs. Specify the requested session for an existing or managed browser. Use control_observe to verify an exact target and account without input.",
       inputSchema: {
         bundle: z.string().regex(/^[\w.-]{1,160}$/),
         titleContains: z.string().max(180).default(""),
+        session: z.enum(["existing", "managed"]).optional(),
         origin: origin.optional(),
       },
     },
-    ({ bundle, titleContains, origin: site }) =>
+    ({ bundle, titleContains, origin: site, session: requested }) =>
       audit("control_discover", async () => {
         const scope: Target = { session: "existing", bundle, title: titleContains, origin: site };
-        const found = await native("discover", scope, "");
-        const sources: Record<string, unknown> = { windows: found.windows ?? [] };
-        if (bundle === "com.google.Chrome" || bundle === "com.apple.Safari") {
+        const isBrowser = bundle === "com.google.Chrome" || bundle === "com.apple.Safari";
+        const attempts: string[] = [];
+        const sources: Record<string, unknown> = { attempts };
+        if (requested === "managed" && bundle !== "com.google.Chrome")
+          throw new Error("The managed session requires Chrome");
+        try {
+          // Window titles alone cannot attest an origin. Scoped site discovery returns tabs only.
+          const found = requested && site ? [] : (await native("discover", scope, "")).windows ?? [];
+          const managedPid = browser.managedPid?.();
+          sources.windows = requested ? found.filter(w =>
+            requested === "managed" ? w.pid === managedPid : w.pid !== managedPid) : found;
+        } catch (error) {
+          if (!isBrowser) throw error;
+          // Tab discovery has independent read access even if the window helper failed.
+          sources.windows = [];
+          sources.windowDiscovery = "native_window_discovery_unavailable";
+        }
+        if (isBrowser && requested !== "managed") {
           try {
             const result = await exec(
               "/usr/bin/osascript",
@@ -146,106 +181,157 @@ export function registerControlWorkflow(
                 titleContains,
                 site ?? "",
                 "discover",
+                ...(requested === "existing" ? ["", String(browser.managedPid?.() ?? 0)] : []),
               ],
               { timeout: 4000 },
             );
-            sources.existingTabs = JSON.parse(result.stdout);
+            const observed = result.stdout.trim();
+            if (observed === "ambiguous_session") sources.tabDiscovery = "ambiguous_session";
+            else sources.existingTabs = observed === "not_running" ? [] : JSON.parse(observed);
           } catch {
             sources.tabDiscovery = "native_browser_automation_unavailable";
           }
-          if (bundle === "com.google.Chrome")
-            for (const [session, port] of [
-              ["managed", browser],
-              ["attached", services.existingChrome],
-            ] as const) {
-              if (!port) continue;
-              try {
-                sources[session] = (await port.listTabs())
-                  .filter(
-                    (t) =>
-                      t.title.toLowerCase().includes(titleContains.toLowerCase()) &&
-                      (!site || t.origin === site),
-                  )
-                  .slice(0, 40)
-                  .map(({ title, origin }) => ({ title, origin }));
-              } catch {
-                sources[session] = "unavailable";
-              }
-            }
         }
+        if (bundle === "com.google.Chrome")
+          for (const [session, port] of [
+            ["managed", browser],
+            ["attached", services.existingChrome],
+          ] as const) {
+            if (!port || (requested && session !== (requested === "managed" ? "managed" : "attached"))) continue;
+            try {
+              sources[session] = (await retryObservation(session, attempts, () => port.listTabs()))
+                .filter(
+                  (t) =>
+                    t.title.toLowerCase().includes(titleContains.toLowerCase()) &&
+                    (!site || t.origin === site),
+                )
+                .slice(0, 40)
+                .map(({ title, origin }) => ({ title, origin }));
+            } catch {
+              sources[session] = "unavailable";
+            }
+          }
         return sources;
       }),
   );
 
-  async function inspect(t: Target, name: string, allowSelection: boolean, skipDOM = false, requireCDP = false) {
-    const attempts: string[] = [];
-    const dom =
-      t.session === "managed"
-        ? browser
-        : t.bundle === "com.google.Chrome"
-          ? services.existingChrome
-          : undefined;
-    if (t.session === "managed" && skipDOM && !browser.managedPid?.())
-      return { status: "managed_identity_unavailable", attempts };
-    if (dom && !skipDOM) {
-      try {
-        const tabs = (await dom.listTabs()).filter((tab) => tab.origin === t.origin && tab.title === t.title);
-        if (tabs.length > 1) return { status: "ambiguous_tab", attempts };
-        if (tabs.length === 1) {
-          const snapshot = await dom.snapshot(tabs[0]!.id, 1000);
-          if (snapshot.origin !== t.origin) return { status: "target_changed", attempts };
-          if (t.accountControl && snapshot.elements.filter((e) => e.name === t.accountControl).length !== 1)
-            return { status: "account_unverified", attempts };
-          const hits = snapshot.elements.filter((e) => e.name === name);
-          if (hits.length === 1 && !snapshot.truncated)
-            return { status: "ready", route: "cdp", tab: tabs[0]!.id, ref: hits[0]!.ref, attempts };
-          if (!hits.length && !snapshot.truncated) attempts.push("cdp_control_missing");
-          if (hits.length > 1) return { status: "ambiguous_control", attempts };
-        }
-        attempts.push("cdp_target_missing");
-      } catch {
-        attempts.push("cdp_unavailable");
-      }
-      // A native fallback must belong to the same managed Chrome process.
-      if (t.session === "managed" && !browser.managedPid?.())
-        return { status: "managed_identity_unavailable", attempts };
+  async function inspectDOM(t: Target, name: string, attempts: string[], guardFilePicker = false): Promise<Inspection | undefined> {
+    const dom = t.session === "managed" ? browser : t.bundle === "com.google.Chrome" ? services.existingChrome : undefined;
+    if (!dom) return;
+    try {
+      const found = await retryObservation("cdp", attempts, async () => {
+        const tabs = (await dom.listTabs()).filter(tab => tab.origin === t.origin && tab.title === t.title);
+        if (tabs.length > 1) return { status: "ambiguous_tab" };
+        if (!tabs.length) { attempts.push("cdp_target_missing"); return; }
+        const tab = tabs[0]!;
+        const snapshot = await dom.snapshot(tab.id, 1000);
+        if (snapshot.origin !== t.origin) return { status: "target_changed" };
+        if (t.accountControl && (snapshot.truncated ||
+            snapshot.elements.filter(e => e.name === t.accountControl).length !== 1))
+          return { status: "account_unverified" };
+        const hits = snapshot.elements.filter(e => e.name === name);
+        // A known file input or associated label must not fall back to a native/visual click.
+        if (guardFilePicker && hits.some(element => element.filePicker)) return { status: externalUploadHandoff.status };
+        if (hits.length > 1) return { status: "ambiguous_control" };
+        if (snapshot.truncated) { attempts.push("cdp_incomplete"); return; }
+        if (!hits.length) { attempts.push("cdp_control_missing"); return; }
+        // A tab may change while taking the snapshot, including within the same origin.
+        const current = await dom.getTab(tab.id);
+        if (current.origin !== t.origin || current.title !== t.title) return { status: "target_changed" };
+        return { status: "ready", route: "cdp" as const, tab: tab.id, ref: hits[0]!.ref };
+      });
+      if (found) return { ...found, attempts };
+    } catch {
+      attempts.push("cdp_unavailable");
     }
-    // Guarded downloads cannot use AX, OCR, AppleScript tab selection or
-    // native clicks: those paths cannot control the file destination.
-    // A definite missing DOM control is a code-defect signal even for guarded
-    // downloads. Return it for the optional authorized repair workflow, but
-    // NEVER fall back to an unguarded native click or tab selection.
+  }
+
+  async function inspect(t: Target, name: string, allowSelection: boolean, skipDOM = false, requireCDP = false): Promise<Inspection> {
+    const attempts: string[] = [];
+    if (!skipDOM) {
+      const result = await inspectDOM(t, name, attempts, allowSelection);
+      if (result) return result;
+    }
+    // Only CDP can bind a download to the authorized destination.
     if (requireCDP) return {
       status: attempts.includes("cdp_control_missing") ? "web_control_missing" : "capture_route_unavailable",
       attempts,
     };
-    let view = await native("observe", t, name);
-    if (allowSelection && t.session === "existing" && view.status === "window_missing" && t.origin) {
-      try {
-        attempts.push(await selectTab(t));
-      } catch {
-        attempts.push("tab_automation_unavailable");
-      }
-      view = await native("observe", t, name);
-    }
-    attempts.push(view.status);
-    if (["window_missing", "origin_unverified", "incomplete_tree"].includes(view.status)) {
-      view = await native("visualInspect", t, name);
-      attempts.push(view.status);
-    }
-    if (view.status !== "observed")
-      return {
-        status: attempts.includes("cdp_control_missing") ? "web_control_missing" : view.status,
-        attempts,
-      };
-    if (!identityOK(t, view)) return { status: "target_changed", attempts };
-    if (t.accountControl) {
-      const account = await native("observe", t, t.accountControl, view.pid);
-      if (account.matched !== 1) return { status: "account_unverified", attempts };
-    }
-    if (view.matched === 1) return { status: "ready", route: "ax", pid: view.pid, attempts };
-    return { status: view.matched ? "ambiguous_control" : "visual_review", attempts };
+    return inspectNative(t, name, allowSelection, attempts);
   }
+
+  async function inspectNative(t: Target, name: string, allowSelection: boolean, attempts: string[]): Promise<Inspection> {
+    const pid = t.session === "managed" ? browser.managedPid?.() : undefined;
+    if (t.session === "managed" && !pid) return { status: "managed_identity_unavailable", attempts };
+    const observe = () => native("observe", t, name, pid);
+    let view: Native;
+    try {
+      view = await retryObservation("ax", attempts, observe);
+      if (allowSelection && t.session === "existing" && view.status === "window_missing" && t.origin) {
+        try { attempts.push(await selectTab(t)); }
+        catch { attempts.push("tab_automation_unavailable"); }
+        view = await observe();
+      }
+      attempts.push(view.status);
+      if (["window_missing", "origin_unverified", "incomplete_tree"].includes(view.status)) {
+        view = await native("visualInspect", t, name, pid);
+        attempts.push(view.status);
+      }
+      if (view.status === "account_unverified") return { status: view.status, attempts };
+      if (view.status !== "observed") return {
+        status: attempts.includes("cdp_control_missing") ? "web_control_missing" : view.status, attempts,
+      };
+      if (!identityOK(t, view)) return { status: "target_changed", attempts };
+      if (t.accountControl && !view.accountMatched) return { status: "account_unverified", attempts };
+      if (view.matched === 1) return { status: "ready", route: "ax", pid: view.pid, attempts };
+      return { status: view.matched ? "ambiguous_control" : "visual_review", attempts };
+    } catch {
+      attempts.push("native_observation_unavailable");
+      return { status: "native_observation_unavailable", attempts };
+    }
+  }
+
+  // A device-local hint speeds up repeated reads. The key includes the target,
+  // account and requested evidence. The fixed slots bound disk use on long-lived nodes.
+  async function observeControl(t: Target, name: string) {
+    const key = createHash("sha256").update(JSON.stringify([
+      t.session, t.bundle, t.origin, t.title, t.accountControl, name,
+    ])).digest("hex");
+    const hints = path.join(config.reachStateDirectory, "control-route-hints");
+    const slot = path.join(hints, key.slice(0, 2) + ".json");
+    let preferNative = false;
+    try {
+      const hint = JSON.parse(await readFile(slot, "utf8"));
+      preferNative = hint.key === key && hint.route === "ax";
+    } catch { /* A missing or invalid hint never blocks a fresh observation. */ }
+    let result: Inspection;
+    if (preferNative) {
+      result = await inspectNative(t, name, false, ["last_verified_ax"]);
+      const terminal = ["ready", "account_unverified", "ambiguous_control", "ambiguous_window", "target_changed"];
+      if (!terminal.includes(result.status)) {
+        const next = await inspectDOM(t, name, result.attempts);
+        if (next) result = next;
+      }
+    } else {
+      result = await inspect(t, name, false);
+    }
+    if (result.status !== "ready") return { status: result.status, verified: false, attempts: result.attempts };
+    try {
+      await mkdir(hints, { recursive: true, mode: 0o700 });
+      await atomicJson(slot, { key, route: result.route, observedAt: Date.now() });
+    } catch { /* Fresh evidence remains valid even if this performance hint cannot be saved. */ }
+    return { status: "verified", verified: true, route: result.route, attempts: result.attempts };
+  }
+
+  server?.registerTool(
+    "control_observe",
+    {
+      annotations: readOnly,
+      description: "Verify one named control on an exact window or browser origin, title, session, and optional account marker. Rechecks a transient read and tries available routes on this Mac. No tab selection, input, or browser launch.",
+      inputSchema: { target, controlName: z.string().trim().min(1).max(180) },
+    },
+    ({ target: t, controlName }) => audit("control_observe", () => observeControl(t, controlName)),
+  );
   function identityOK(t: Target, view: Native & { pid?: number }) {
     return t.session === "managed"
       ? view.pid === browser.managedPid?.() && !!view.pid
@@ -253,7 +339,7 @@ export function registerControlWorkflow(
   }
   async function verified(p: Plan) {
     if (p.verify.kind === "control")
-      return (await inspect(p.target, p.verify.name, false)).status === "ready";
+      return (await observeControl(p.target, p.verify.name)).verified;
     const filename = files.resolve(p.verify.path);
     try {
       const fd = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -275,9 +361,18 @@ export function registerControlWorkflow(
   async function claim(id: string, key: string) {
     return durableExclusiveClaim(path.join(dir(id), key));
   }
+  async function hasUploadHandoff(id: string) {
+    try { await lstat(path.join(dir(id), "external-upload-handoff")); return true; }
+    catch (error) { if (codeIs(error, "ENOENT")) return false; throw error; }
+  }
+  async function recordUploadHandoff(id: string) {
+    // Move our exclusive pre-dispatch claim atomically. Maintenance then sees no
+    // outstanding effect and a resumed UI job still sees the durable handoff.
+    await rename(path.join(dir(id), "effect"), path.join(dir(id), "external-upload-handoff"));
+    await syncDirectory(dir(id));
+  }
   async function readStatus(id: string) {
     const p = await load(id);
-    const evidence = await verified(p);
     let last = { status: "planned" };
     try {
       last = JSON.parse(await readFile(path.join(dir(id), "last.json"), "utf8"));
@@ -286,11 +381,13 @@ export function registerControlWorkflow(
     }
     let dispatched = false;
     try {
-      await readFile(path.join(dir(id), "effect"));
+      await lstat(path.join(dir(id), "effect"));
       dispatched = true;
     } catch (e) {
       if (!codeIs(e, "ENOENT")) throw e;
     }
+    const uploadHandoff = await hasUploadHandoff(id);
+    const evidence = !uploadHandoff && await verified(p);
     return {
       jobId: id,
       target: p.target,
@@ -300,6 +397,7 @@ export function registerControlWorkflow(
       repair: await repairState(id),
       sessionWait: await sessionWait(id),
       status: evidence ? "verified" : dispatched ? "outcome_unverified" : last.status,
+      ...(uploadHandoff ? externalUploadHandoff : {}),
     };
   }
 
@@ -381,7 +479,7 @@ export function registerControlWorkflow(
     files.policy?.execution();
     const p = await load(jobId);
     const before = await readStatus(jobId);
-    if (before.evidence || before.status === "outcome_unverified") return before;
+    if (before.evidence || before.status === "outcome_unverified" || before.status === externalUploadHandoff.status) return before;
     if (p.verify.kind === "file" && p.captureDownload) {
       try {
         await lstat(files.resolve(p.verify.path, undefined, true));
@@ -402,6 +500,13 @@ export function registerControlWorkflow(
       return { jobId, status: "capture_route_unavailable", next: "CDP download capture is required; no action dispatched." };
     }
     const route = await inspect(p.target, p.button, true, skipDOM, p.captureDownload);
+    if (route.status === externalUploadHandoff.status) {
+      if (await claim(jobId, "effect")) {
+        await recordUploadHandoff(jobId);
+        await atomicJson(path.join(dir(jobId), "last.json"), externalUploadHandoff);
+      }
+      return readStatus(jobId);
+    }
     if (route.status === "visual_review" && !point) {
       // Focus only with the saved plan's permission, before capturing a new frame.
       // Never raise a window underneath a caller-supplied coordinate frame.
@@ -455,6 +560,12 @@ export function registerControlWorkflow(
       return { jobId, status: "capture_route_unavailable", next: "Use a verified CDP download route; no action dispatched." };
     }
     if (!(await claim(jobId, "effect"))) return readStatus(jobId);
+    if (await hasUploadHandoff(jobId)) {
+      // Another worker identified this picker while our own inspection was running.
+      await rm(path.join(dir(jobId), "effect"));
+      await syncDirectory(dir(jobId));
+      return readStatus(jobId);
+    }
     let result = "outcome_unknown";
     let nativeEvidence: Native | undefined;
     try {
@@ -490,6 +601,11 @@ export function registerControlWorkflow(
         result = nativeEvidence.status;
       }
     } catch (error) {
+      // The document can turn an ordinary control into a picker after discovery.
+      if (error instanceof ControlError && error.code === "EXTERNAL_UPLOAD_HANDOFF") {
+        await recordUploadHandoff(jobId);
+        result = externalUploadHandoff.status;
+      }
       // These adapter errors are raised before Playwright dispatches input. A timeout is ambiguous.
       const code = (error as { code?: string }).code ?? "";
       if (
@@ -524,6 +640,7 @@ export function registerControlWorkflow(
       [
         "target_changed",
         "target_occluded",
+        "account_unverified",
         "visual_events_disabled",
         "session_locked",
         "origin_unverified",

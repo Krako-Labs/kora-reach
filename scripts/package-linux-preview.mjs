@@ -11,8 +11,8 @@ import { fileURLToPath } from "node:url";
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const codeExtension = /\.(?:js|mjs|cjs)$/;
-const sourceExtension = /\.(?:ts|js|mjs|cjs|jxa|swift|html|css|svg|png|ico|woff2?|ttf)$/;
-const builtExtension = /\.(?:js|mjs|cjs|json|map|ts|html|css|svg|png|ico|woff2?|ttf)$/;
+const sourceExtension = /^(?:apps\/reach-node\/src\/staged-file\.py)$|\.(?:ts|js|mjs|cjs|jxa|swift|html|css|svg|png|ico|woff2?|ttf)$/;
+const builtExtension = /^(?:apps\/reach-node\/dist\/src\/staged-file\.py)$|\.(?:js|mjs|cjs|json|map|ts|html|css|svg|png|ico|woff2?|ttf)$/;
 
 export function parsePreviewArgs(args) {
   const values = new Map();
@@ -112,7 +112,7 @@ export async function collectPreviewInputs(root, { withMail = false } = {}) {
   const fixed = [
     "package.json", "LICENSE", "NOTICE",
     "apps/reach-node/package.json", "apps/reach-node/package-lock.json", "apps/reach-node/LICENSE",
-    "scripts/setup-linux.mjs", "scripts/doctor-linux.mjs", "scripts/access-doctor.mjs",
+    "scripts/setup-linux.mjs", "scripts/setup-work.mjs", "scripts/doctor-linux.mjs", "scripts/access-doctor.mjs", "scripts/chatgpt-work.mjs", "scripts/tailscale-status.mjs", "scripts/tailscale-apt-source.py",
     "docs/LINUX_SETUP.md", "docs/CHATGPT_FIRST_MCP.md",
     ...(withMail ? ["apps/reach-mail/package.json", "apps/reach-mail/README.md",
       "apps/reach-mail/LICENSE", "apps/reach-mail/NOTICE", "docs/NAS_MAIL_INTEGRATION.md"] : []),
@@ -135,6 +135,11 @@ export async function collectPreviewInputs(root, { withMail = false } = {}) {
   const compiled = await listFiles(root, "apps/reach-node/dist/src", builtExtension);
   await requireFile(root, "apps/reach-node/dist/src/server.js");
   await requireFile(root, "apps/reach-node/dist/src/reach-runner.mjs");
+  const stagedAsset = "apps/reach-node/dist/src/staged-file.py";
+  await requireFile(root, stagedAsset);
+  if (!(await readFile(path.join(root, stagedAsset))).equals(await readFile(path.join(root, "apps/reach-node/src/staged-file.py")))) {
+    throw Error("The compiled staged-file.py differs from its source. Rebuild the server distribution.");
+  }
   await requireFile(root, "apps/reach-node/dist/src/mail-tools.js");
   for (const relative of compiled) {
     const local = relative.slice("apps/reach-node/dist/src/".length);
@@ -215,6 +220,7 @@ export function renderPreviewReadme({ withMail = false } = {}) {
   "",
   "Extract this archive to a permanent location. The launcher refers to that location.",
   "The archive includes compiled server code and production dependencies. Do not rebuild it during setup.",
+  "For ChatGPT Work on the web, start with [Connect Web Chat](docs/LINUX_SETUP.md#connect-web-chat). Reuse the remote custom MCP connection for this device. The commands below configure local-only access.",
   "",
   "~~~sh",
   "node scripts/setup-linux.mjs --no-install --dry-run",
@@ -280,7 +286,7 @@ export async function packageLinuxPreview(args) {
     const runtimeFiles = new Set(inputs.runtimeSource);
     for (const file of inputs.source.files.filter(file => runtimeFiles.has(file.path))) await copyChecked(root, stage, file);
     for (const file of inputs.built.files) await copyChecked(root, stage, file);
-    for (const file of ["bin/kora.js", "scripts/setup-linux.mjs", "scripts/doctor-linux.mjs",
+    for (const file of ["bin/kora.js", "scripts/setup-linux.mjs", "scripts/setup-work.mjs", "scripts/doctor-linux.mjs",
       ...(options.withMail ? ["apps/reach-mail/bin/reach-mail.mjs"] : [])]) {
       await chmod(path.join(stage, file), 0o755);
     }

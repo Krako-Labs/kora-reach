@@ -6,14 +6,30 @@ import type { AppConfig } from "./config.js";
 
 export type WorkspaceAccessMode = "legacy-unrestricted" | "restricted" | "full";
 
-export class PolicyDenied extends Error {
-  readonly code = "WORKSPACE_DENIED";
+export const executionScopeSchema = z.enum(["host_account", "workspace_only"])
+  .describe("host_account uses the operator-enabled service account. workspace_only requires OS isolation and is refused by this runtime.");
+export type ExecutionScope = z.infer<typeof executionScopeSchema>;
 
-  constructor() {
-    super("Operation denied by local workspace policy");
+export class PolicyDenied extends Error {
+  constructor(readonly code = "WORKSPACE_DENIED", message = "Operation denied by local workspace policy", readonly scopeReason?: "outside_workspace") {
+    super(message);
     this.name = "PolicyDenied";
   }
 }
+export function admitHostExecution(policy?: WorkspacePolicy, required: ExecutionScope = "host_account"): void {
+  policy?.execution();
+  if (required === "workspace_only") {
+    throw new PolicyDenied("WORKSPACE_ISOLATION_UNAVAILABLE", "Workspace-only execution requires an OS-isolated runner");
+  }
+}
+export const hostExecutionTools = new Set(["exec_command", "run_script", "write_stdin", "kora_local_task", "reach_job_start"]);
+
+export function canReadExecutionDetails(policy: WorkspacePolicy | undefined, cwd: string): boolean {
+  if (!policy) return true;
+  if (!policy.allowExecution) return false;
+  try { policy.path(cwd); return true; } catch { return false; }
+}
+
 export function within(root: string, target: string): boolean {
   const relative = path.relative(root, target);
   return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
@@ -50,7 +66,10 @@ const policySchema = z.union([
 
 export class WorkspacePolicy {
   readonly enabled: boolean;
-  readonly allowExecution: boolean;
+  #configuredExecution: boolean;
+  readonly #file?: string;
+  #fileInfo?: ReturnType<typeof statSync>;
+  #invalidated = false;
   readonly mode: WorkspaceAccessMode;
   readonly digest?: string;
   readonly #roots: Array<{ lexical: string; canonical: string; dev: number; ino: number }> = [];
@@ -59,9 +78,11 @@ export class WorkspacePolicy {
   constructor(config: AppConfig) {
     this.enabled = Boolean(config.reachPolicyFile);
     this.mode = this.enabled ? "restricted" : "legacy-unrestricted";
-    this.allowExecution = !this.enabled;
+    this.#configuredExecution = !this.enabled;
+    this.#file = config.reachPolicyFile;
     if (!config.reachPolicyFile) return;
     try {
+      this.#fileInfo = statSync(config.reachPolicyFile);
       const raw = readFileSync(config.reachPolicyFile, "utf8");
       const policy = policySchema.parse(JSON.parse(raw));
       this.digest = createHash("sha256").update(raw).digest("hex");
@@ -70,12 +91,12 @@ export class WorkspacePolicy {
 
       if (policy.version === 2 && policy.mode === "full") {
         this.mode = "full";
-        this.allowExecution = true;
+        this.#configuredExecution = true;
         return;
       }
 
       this.mode = "restricted";
-      this.allowExecution = policy.allowExecution;
+      this.#configuredExecution = policy.allowExecution;
       this.#roots = policy.roots.map(root => {
         const lexical = path.resolve(root), canonical = realpathSync(lexical);
         const info = statSync(canonical);
@@ -85,12 +106,37 @@ export class WorkspacePolicy {
     } catch { throw new Error("Invalid local workspace policy; startup refused"); }
   }
 
-  get fullComputerAccess(): boolean { return this.mode === "full"; }
+  get fullComputerAccess(): boolean { return this.mode === "full" && this.policyCurrent; }
   get restricted(): boolean { return this.mode === "restricted"; }
-  get unrestrictedHostAccess(): boolean { return this.mode !== "restricted"; }
+  get unrestrictedHostAccess(): boolean { return this.mode !== "restricted" && this.policyCurrent; }
+
+  get policyCurrent(): boolean {
+    if (!this.#file) return true;
+    if (this.#invalidated) return false;
+    try {
+      const current = statSync(this.#file);
+      const previous = this.#fileInfo;
+      if (previous && current.dev === previous.dev && current.ino === previous.ino &&
+          current.ctimeMs === previous.ctimeMs && current.mtimeMs === previous.mtimeMs &&
+          current.size === previous.size) return true;
+      if (current.isFile() && current.size <= 1024 * 1024 && createHash("sha256").update(readFileSync(this.#file)).digest("hex") === this.digest) {
+        this.#fileInfo = current;
+        return true;
+      }
+    } catch { /* A missing or unreadable policy cannot authorize a new effect. */ }
+    this.#invalidated = true;
+    return false;
+  }
+
+  get allowExecution(): boolean { return this.#configuredExecution && this.policyCurrent; }
+
+  #assertCurrent(): void {
+    if (!this.policyCurrent) throw new PolicyDenied("POLICY_CHANGED", "Local workspace policy changed; reload the node before accepting new work");
+  }
 
   execution(): void {
-    if (!this.allowExecution) throw new PolicyDenied();
+    this.#assertCurrent();
+    if (!this.#configuredExecution) throw new PolicyDenied();
   }
 
   #protectControlState(lexical: string, canonical: string, mutation: boolean): void {
@@ -106,8 +152,13 @@ export class WorkspacePolicy {
 
   path(target: string, mutation = false): string {
     if (!this.enabled) return target;
+    this.#assertCurrent();
     try {
-      const lexical = path.resolve(target), canonical = canonicalTarget(lexical);
+      const lexical = path.resolve(target);
+      if (this.restricted && !this.#roots.some(root => within(root.lexical, lexical) || within(root.canonical, lexical))) {
+        throw new PolicyDenied("WORKSPACE_DENIED", undefined, "outside_workspace");
+      }
+      const canonical = canonicalTarget(lexical);
       this.#protectControlState(lexical, canonical, mutation);
       if (this.mode === "full") return lexical;
 
@@ -116,15 +167,14 @@ export class WorkspacePolicy {
         const info = statSync(root.lexical);
         if (realpathSync(root.lexical) !== root.canonical || info.dev !== root.dev || info.ino !== root.ino) throw new PolicyDenied();
       }
-      if (!this.#roots.some(root => within(root.lexical, lexical) || within(root.canonical, lexical)) ||
-          !this.#roots.some(root => within(root.canonical, canonical))) throw new PolicyDenied();
+      if (!this.#roots.some(root => within(root.canonical, canonical))) throw new PolicyDenied();
       for (const candidate of [lexical, canonical]) {
         if (mutation && this.#roots.some(root => within(candidate, root.canonical) || within(candidate, root.lexical))) {
           throw new PolicyDenied();
         }
       }
       return lexical;
-    } catch { throw new PolicyDenied(); }
+    } catch (error) { if (error instanceof PolicyDenied) throw error; throw new PolicyDenied(); }
   }
 
   unsupported(): void {

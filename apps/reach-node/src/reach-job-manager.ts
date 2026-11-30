@@ -1,6 +1,6 @@
 import { diagnoseRun } from "./reach-diagnostics.js";
 import { realpathSync } from "node:fs";
-import { within, PolicyDenied } from "./workspace-policy.js";
+import { within, PolicyDenied, admitHostExecution, canReadExecutionDetails, type ExecutionScope } from "./workspace-policy.js";
 import { createHash, randomUUID, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, readdir, stat, writeFile, chmod, realpath } from "node:fs/promises";
 import path from "node:path";
@@ -54,6 +54,7 @@ export interface ReachJob {
   exitCode?: number | null;
   error?: string;
   artifacts: ReachArtifact[];
+  contentAccess?: "withheld";
   retryOf?: string;
   runId?: string;
   recovery?: "attached" | "terminal" | "unverified";
@@ -234,7 +235,9 @@ export class ReachJobManager {
   async get(id: string): Promise<ReachJob & { output: string }> {
     await this.#operations;
     const job = this.#require(id);
-    return { ...this.#publicJob(job), output: await this.#readLog(id) };
+    const output = canReadExecutionDetails(this.#fileService.policy, job.cwd) ? await this.#readLog(id) : "";
+    const visible = this.#publicJob(job);
+    return { ...visible, output: visible.contentAccess === "withheld" ? "" : output };
   }
 
   // Persistent Goal observation needs only runner outcome metadata, not the
@@ -282,12 +285,12 @@ export class ReachJobManager {
     });
   }
 
-  start(command: string, workdir?: string, retryOf?: string): Promise<ReachJob> {
-    return this.audit.run("console", "job_start", () => this.#exclusive(() => this.#start(command, workdir, retryOf)));
+  start(command: string, workdir?: string, retryOf?: string, scope?: ExecutionScope): Promise<ReachJob> {
+    return this.audit.run("console", "job_start", () => this.#exclusive(() => this.#start(command, workdir, retryOf, scope)));
   }
 
-  async #start(command: string, workdir?: string, retryOf?: string): Promise<ReachJob> {
-    this.#fileService.policy?.execution();
+  async #start(command: string, workdir?: string, retryOf?: string, scope?: ExecutionScope): Promise<ReachJob> {
+    admitHostExecution(this.#fileService.policy, scope);
     const normalizedCommand = command.trim();
     if (!normalizedCommand || normalizedCommand.length > 32_768) {
       throw new Error("Command must contain between 1 and 32768 characters");
@@ -533,6 +536,13 @@ export class ReachJobManager {
   #logPath(id: string): string { return path.join(this.#logsDirectory, `${id}.log`); }
 
   #publicJob(job: StoredReachJob): ReachJob {
+    if (!canReadExecutionDetails(this.#fileService.policy, job.cwd)) {
+      return {
+        id: job.id, runId: job.runId, status: job.status, recovery: job.recovery,
+        startedAt: job.startedAt, endedAt: job.endedAt, exitCode: job.exitCode,
+        command: "", cwd: "", artifacts: [], contentAccess: "withheld",
+      };
+    }
     const { controlKey: _controlKey, baseline: _baseline, cwd, ...publicFields } = job;
     return {
       ...publicFields,
