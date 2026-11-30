@@ -12,6 +12,14 @@ Copy an approved folder, resume an interrupted transfer, and restore a verified 
 
 ## Copy and resume
 
+The [source quick start](../README.md#verified-folder-transfers) runs the preview directly. To use the shorter `kora` commands in this guide, install the reviewed preview in a separate prefix and add its executable to your current shell.
+
+~~~sh
+npm install --global --prefix "$HOME/.local/share/kora-transfer-cli" https://github.com/Krako-Labs/kora-reach.git#b57f65cea1c8230c2aa7789724a679b80fe0030e
+export PATH="$HOME/.local/share/kora-transfer-cli/bin:$PATH"
+kora transfer --help
+~~~
+
 Choose a new private job directory outside the source. Keep the source stable during the copy.
 
 ~~~sh
@@ -24,7 +32,7 @@ The job records the source identity and SHA-256 inventory before copying. A retr
 
 ## Send to a second device
 
-Install the transfer CLI and rsync 3 on both devices. The receiver uses an unprivileged account and an existing SSH connection with a trusted host key. Choose a private job location for that account.
+Install the same transfer CLI and rsync 3 on both devices. On the receiver, put the preview executable on the noninteractive SSH login path. From the sender, run `ssh lab-node 'kora transfer prepare --help'` with your trusted SSH alias to check that the preview is available. Choose a private job location for the unprivileged receiving account.
 
 On the sending device, use the known SSH alias and the exact new directory you authorize. This command prepares the receiver, binds its reservation to the source job, sends the folder, and verifies the returned receipt. Repeat it with the same arguments to resume.
 
@@ -58,7 +66,7 @@ Restored files are under `restore-job/data`. A successful restore independently 
 
 ## Supported data
 
-The inventory covers names, directory structure, regular file bytes, supported in-tree relative links, hard-link relationships between files inside the selected tree, POSIX modes, and modification times to whole seconds on files and directories inside the root. The link target text is checked without reading its target. Restore can represent zero-filled ranges as sparse files on filesystems that support them. SHA-256 verifies logical contents. It does not measure disk allocation or bytes sent over SSH.
+The inventory covers names, directory structure, regular file bytes, supported in-tree relative links, hard-link relationships between files inside the selected tree, POSIX modes, and modification times to whole seconds on files and directories inside the root. The inventory rejects absolute link targets and targets containing a `..` path component, special files and setuid, setgid or sticky permission bits. It checks link text without reading the target. Restore can represent zero-filled ranges as sparse files on filesystems that support them. SHA-256 verifies logical contents. It does not measure disk allocation or bytes sent over SSH.
 
 The implementation does not preserve ownership, ACLs, arbitrary extended attributes, Finder metadata or a bootable system image. A complete macOS account or disaster-recovery backup needs a backup method that supports its metadata and restores the operating system. A regular folder receipt covers only the requested folder and the features listed above.
 
