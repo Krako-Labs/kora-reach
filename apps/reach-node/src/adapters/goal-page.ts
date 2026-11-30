@@ -12,8 +12,6 @@ async function checkPage({ action: a, mode }: { action: GoalBrowserAction; mode:
   const at = document.location.href;
   const target = a.kind === "browser_observe" && a.link ? a.link.destinationUrl : a.sourceUrl;
   if ((at !== target && at !== a.sourceUrl) || window !== window.top) return "changed";
-  const name = (el: Element) => (el.getAttribute("aria-label") || el.getAttribute("title") ||
-    el.textContent || "").trim().replace(/\s+/g, " ");
   let tree: ParentNode = document;
   if (mode === "readback") {
     if (a.kind !== "browser_apply" || at !== a.sourceUrl) return "changed";
@@ -40,25 +38,35 @@ async function checkPage({ action: a, mode }: { action: GoalBrowserAction; mode:
       if (document.location.href !== at) return "changed";
     } catch { return "unavailable"; }
   }
-  const visible = (el: Element) => {
-    if (el.closest("[hidden],[aria-hidden=true]")) return false;
-    if (tree !== document) return true;
-    const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+  // Object methods keep the callback self-contained when the dev transpiler
+  // preserves function names. Node-side helpers cannot run inside Chromium.
+  const controls = {
+    name(el: Element) {
+      return (el.getAttribute("aria-label") || el.getAttribute("title") || el.textContent || "")
+        .trim().replace(/\s+/g, " ");
+    },
+    visible(el: Element) {
+      if (el.closest("[hidden],[aria-hidden=true]")) return false;
+      if (tree !== document) return true;
+      const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+    },
+    named(label: string): Element[] {
+      return all.filter(el => controls.name(el) === label);
+    },
   };
-  const all = Array.from(tree.querySelectorAll("a[href],button,select,[role],[aria-label]")).filter(visible);
+  const all = Array.from(tree.querySelectorAll("a[href],button,select,[role],[aria-label]")).filter(controls.visible);
   if (all.length > 1000) return "ambiguous";
-  const named = (label: string) => all.filter(el => name(el) === label);
-  const accounts = named(a.accountControl).length;
-  const logins = a.loginControl ? named(a.loginControl).length : 0;
+  const accounts = controls.named(a.accountControl).length;
+  const logins = a.loginControl ? controls.named(a.loginControl).length : 0;
   if (!accounts && logins === 1) return "login";
   if (accounts !== 1 || logins) return "account";
-  const receipts = named(a.expectedControl).length;
+  const receipts = controls.named(a.expectedControl).length;
   if (receipts > 1) return "ambiguous";
   if (a.kind === "browser_observe") {
     if (at === target) return receipts === 1 ? "receipt" : "missing";
     if (!a.link || at !== a.sourceUrl) return "changed";
-    const links = named(a.link.name).filter(el => el.localName === "a");
+    const links = controls.named(a.link.name).filter(el => el.localName === "a");
     if (links.length !== 1) return "ambiguous";
     const link = links[0] as HTMLAnchorElement;
     if (link.href !== a.link.destinationUrl || new URL(link.href).origin !== location.origin ||
@@ -67,7 +75,7 @@ async function checkPage({ action: a, mode }: { action: GoalBrowserAction; mode:
     location.assign(link.href);
     return "sent";
   }
-  const fields = Array.from(tree.querySelectorAll("select")).filter(el => el.name === a.fieldName && visible(el));
+  const fields = Array.from(tree.querySelectorAll("select")).filter(el => el.name === a.fieldName && controls.visible(el));
   if (fields.length !== 1) return "unsupported";
   const field = fields[0]!, form = field.form;
   if (tree.querySelector("base[href],base[target],script") || form?.querySelector("[onclick],[onchange],[onsubmit]") ||
@@ -77,7 +85,7 @@ async function checkPage({ action: a, mode }: { action: GoalBrowserAction; mode:
   if (option.length !== 1) return "unsupported";
   // Bind the optional save to one ordinary settings form. The form has a single
   // editable field and no file, credential, consent, hidden or alternate-submit controls.
-  const save = named(a.saveLabel).filter(el => el.localName === "button" && (el as HTMLButtonElement).form === form);
+  const save = controls.named(a.saveLabel).filter(el => el.localName === "button" && (el as HTMLButtonElement).form === form);
   if (save.length !== 1) return "unsupported";
   const button = save[0] as HTMLButtonElement;
   const actionPath = new URL(form.getAttribute("action") || a.sourceUrl, a.sourceUrl).href;
