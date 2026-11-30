@@ -37,11 +37,11 @@ async function fixture() {
   const registry={version:1,targets:{site:service, route:{tunnel}, host:{ssh:{address:"127.0.0.1",port:address.port}}}};
   const registryFile=path.join(state,"goal-targets.json");
   await writeFile(registryFile, JSON.stringify(registry),{mode:0o600});
-  return {root,state,workspace,policy,evidence,tunnel,registry,registryFile};
+  return {root,state,workspace,policy,evidence,tunnel,registry,registryFile,token:randomUUID()};
 }
-async function connect(f: Awaited<ReturnType<typeof fixture>>, token="synthetic-recovery-token", useOAuth=false, withPolicy=true) {
+async function connect(f: Awaited<ReturnType<typeof fixture>>, token: string=f.token, useOAuth=false, withPolicy=true) {
   const cfg=loadConfig({KRAKO_REACH_PROFILE:"server",MCP_HOST:"127.0.0.1",MCP_AUTH_TOKEN:token,MCP_DEFAULT_CWD:f.workspace,
-    ...(useOAuth ? {MCP_OAUTH_ENABLED:"true", MCP_OAUTH_APPROVAL_KEY:"fixture-approval-key", MCP_PUBLIC_URL:"http://127.0.0.1:34567"} : {}),
+    ...(useOAuth ? {MCP_OAUTH_ENABLED:"true", MCP_OAUTH_APPROVAL_KEY:randomUUID(), MCP_PUBLIC_URL:"http://127.0.0.1:34567"} : {}),
     ...(withPolicy ? {KRAKO_REACH_POLICY_FILE:f.policy} : {}),KRAKO_REACH_STATE_DIR:f.state,MCP_OAUTH_STATE_FILE:path.join(f.root,"oauth.json")},f.root);
   let clientId: string | undefined;
   if (useOAuth) {
@@ -169,14 +169,14 @@ describe("scoped goal reconciliation through an authenticated MCP request",()=>{
     expect((await node.call({goalId})).steps[0]).toMatchObject({state:"blocked",code:"infra_target_changed"});
     expect(f.evidence.reads).toBe(1);
     await node.close();
-    const other=await connect(f,"different-synthetic-token");
+    const other=await connect(f,randomUUID());
     expect((await other.raw({goalId})).body.result.isError).toBe(true);
     await other.close();
     const dirs=await readdir(path.join(f.state,"goal-recovery"));
     expect(dirs).toHaveLength(1);
     const file=path.join(f.state,"goal-recovery",dirs[0]!,"checkpoint.json");
     const contents=await readFile(file,"utf8");
-    expect(contents).not.toContain("infra_origin_health");expect(contents).not.toContain("synthetic-recovery-token");
+    expect(contents).not.toContain("infra_origin_health");expect(contents).not.toContain(f.token);
     await writeFile(file,JSON.stringify({body:"invalid",iv:"invalid",tag:"invalid"}));
     const after=await connect(f);
     expect((await after.raw({goalId})).body.result.isError).toBe(true);
@@ -201,11 +201,8 @@ describe("scoped goal reconciliation through an authenticated MCP request",()=>{
     const full=await connect(f), goalId=randomUUID();
     const result=await full.call({goalId,steps:[health]});
     expect((await full.call(result.resume.arguments,result.resume.tool)).status).toBe("verified");
-    const read=await fetch(full.baseUrl+"/mcp",{method:"POST",headers:{"Content-Type":"application/json",
-      Accept:"application/json, text/event-stream",Authorization:"Bearer synthetic-recovery-token"},body:JSON.stringify({
-      jsonrpc:"2.0",id:901,method:"tools/call",params:{name:"read_file",arguments:{path:f.registryFile}}
-    })});
-    expect((await read.json()).result.isError).toBe(true);
+    const read=await full.raw({path:f.registryFile},true,"read_file");
+    expect(read.body.result.isError).toBe(true);
   });
   it("read-only status cannot admit a plan, execute a write, navigate, or change the private checkpoint",async()=>{
     const f=await fixture(), node=await connect(f), goalId=randomUUID(), reader="reach_goal_check";
