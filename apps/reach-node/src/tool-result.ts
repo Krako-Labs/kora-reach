@@ -19,6 +19,10 @@ function actionableErrorDetails(error: unknown): Record<string, unknown> | undef
     if (error.code === "POLICY_CHANGED") return {
       code: error.code, retryable: false, suggestedAction: "A controlled node reload must apply the operator's current policy.",
     };
+    if (error.code === "SCOPED_POLICY_REQUIRED") return {
+      code: error.code, retryable: false,
+      suggestedAction: "This node lacks the explicit policy needed to protect goal configuration. Inspect the requested capability through the existing authorized tools. Do not infer a device outage.",
+    };
     if (error.code === "WORKSPACE_ISOLATION_UNAVAILABLE") return {
       code: error.code, retryable: false,
       suggestedAction: "Use admitted direct file tools for file work. A host command cannot satisfy the requested isolation.",

@@ -1,9 +1,13 @@
+import type { GoalObservation } from "../goal-observation.js";
+import type { GoalBrowserAction } from "../goal-browser-recovery.js";
 export interface BrowserTab { id: string; title: string; url: string; origin: string; }
 export interface BrowserElement { ref: string; role: string; name: string; tag: string; description?: string; filePicker?: true; }
 export interface BrowserSnapshot { tabId: string; generation: number; origin: string; elements: BrowserElement[]; truncated: boolean; }
 export interface BrowserStatus { running: boolean; connected: boolean; managed: boolean; profileDirectory?: string; tabs: number; }
 
 export interface BrowserPort {
+  observeGoalPage?(tabId: string, action: GoalBrowserAction): Promise<GoalObservation>;
+  reconcileGoalPage?(tabId: string, action: GoalBrowserAction, claim: () => Promise<boolean>, authorize: (network?: boolean) => Promise<void>): Promise<GoalObservation>;
   managedPid?(): number | undefined;
   start(): Promise<BrowserStatus>;
   status(): Promise<BrowserStatus>;
