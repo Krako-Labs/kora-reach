@@ -48,7 +48,7 @@ const CONTROL_TOOLS = [
   "computer_status", "computer_type",
 ] as const;
 
-const ALL_TOOLS = ["reach_preflight", "reach_probe_workspace_write", "reach_goal_create", "reach_goal_record_verification", "reach_goal_status", "reach_job_start", "reach_job_list", "reach_job_status", "reach_job_stop", "control_begin", "control_discover", "control_observe", "control_run", "control_frame", "control_status", "control_repair", ...CORE_TOOLS, ...CONTROL_TOOLS, "kora_local_task", "computer_live_view", "computer_live_frame", "background_computer_status", "background_app_state", "background_app_action"] as const;
+const ALL_TOOLS = ["reach_preflight", "reach_probe_workspace_write", "reach_goal_create", "reach_goal_reconcile", "reach_goal_check", "reach_goal_record_verification", "reach_goal_status", "reach_job_start", "reach_job_list", "reach_job_status", "reach_job_stop", "control_begin", "control_discover", "control_observe", "control_run", "control_frame", "control_status", "control_repair", ...CORE_TOOLS, ...CONTROL_TOOLS, "kora_local_task", "computer_live_view", "computer_live_frame", "background_computer_status", "background_app_state", "background_app_action"] as const;
 
 type ToolName = (typeof ALL_TOOLS)[number];
 type ToolResult = Awaited<ReturnType<Client["callTool"]>>;
@@ -185,6 +185,10 @@ describe.sequential("all registered MCP tools", () => {
   it("publishes the exact tool inventory and annotations", async () => {
     const listed = await client.listTools();
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([...ALL_TOOLS].sort());
+    const goalReader = listed.tools.find(tool => tool.name === "reach_goal_check");
+    expect(goalReader?.annotations?.readOnlyHint).toBe(true);
+    expect(Object.keys(goalReader!.inputSchema.properties!).sort()).toEqual(["expectedNodeId", "goalId"]);
+    expect(listed.tools.find(tool => tool.name === "reach_goal_reconcile")?.annotations?.readOnlyHint).toBe(false);
     const selection = listed.tools.find(tool => tool.name === "browser_check_selection");
     expect(selection?.annotations?.readOnlyHint).toBe(true);
     expect(selection?.inputSchema.properties).toHaveProperty("expectedDocumentUrl");

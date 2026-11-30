@@ -30,11 +30,12 @@ export type ReachAuthInfo = AuthInfo & { [verifiedOAuthUploadScope]?: string };
 export type VerifiedRequestAuth = (
   | { method: "static_bearer" | "upstream_or_disabled" }
   | { method: "oauth"; clientVerified: boolean; expiresAt: number }
-) & { readonly uploadCheckpointScope?: string };
+) & { readonly uploadCheckpointScope?: string; readonly checkCurrentGrant?: () => Promise<boolean> };
 
 // Server-side checkpoint ownership is deliberately excluded from JSON and spreads.
-function requestReceipt(auth: VerifiedRequestAuth, scope?: string): VerifiedRequestAuth {
+function requestReceipt(auth: VerifiedRequestAuth, scope?: string, checkCurrentGrant?: () => Promise<boolean>): VerifiedRequestAuth {
   if (scope) Object.defineProperty(auth, "uploadCheckpointScope", { value: scope });
+  if (checkCurrentGrant) Object.defineProperty(auth, "checkCurrentGrant", { value: checkCurrentGrant });
   return auth;
 }
 
@@ -55,7 +56,8 @@ export function createBearerAuth(
     if (suppliedToken && config.authToken && tokensEqual(suppliedToken, config.authToken)) {
       const scope = createHmac("sha256", config.authToken)
         .update("kora-reach/upload-checkpoint/v1/static").digest("hex");
-      response.locals.reachAuth = requestReceipt({ method: "static_bearer" }, scope);
+      response.locals.reachAuth = requestReceipt({ method: "static_bearer" }, scope,
+        async () => Boolean(config.authToken && tokensEqual(suppliedToken, config.authToken)));
       next();
       return;
     }
@@ -72,7 +74,13 @@ export function createBearerAuth(
         ) {
           response.locals.reachAuth = requestReceipt({
             method: "oauth", clientVerified: Boolean(authInfo.clientId), expiresAt: authInfo.expiresAt,
-          }, authInfo.clientId ? authInfo[verifiedOAuthUploadScope] : undefined);
+          }, authInfo.clientId ? authInfo[verifiedOAuthUploadScope] : undefined, async () => {
+            // This closure lives only for the admitted HTTP request. Never pass it or its token to a tool result.
+            const live: ReachAuthInfo = await oauthVerifier.verifyAccessToken(suppliedToken);
+            return live.clientId === authInfo.clientId && live[verifiedOAuthUploadScope] === authInfo[verifiedOAuthUploadScope] &&
+              Boolean(live.expiresAt && live.expiresAt > Date.now() / 1000) &&
+              live.resource?.href === expectedResource && live.scopes.includes("mcp:tools");
+          });
           next();
           return;
         }
