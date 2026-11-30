@@ -2,7 +2,8 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:
 import { constants } from "node:fs";
 import { lstat, mkdir, open, unlink } from "node:fs/promises";
 import path from "node:path";
-import { acquireStateWriter, atomicJson, durableExclusiveClaim, syncDirectory } from "./reach-durability.js";
+import { withGoalWriter } from "./goal-checkpoint-writer.js";
+import { atomicJson, durableExclusiveClaim, syncDirectory } from "./reach-durability.js";
 
 async function privateDirectory(directory: string, create = false): Promise<void> {
   if (create) {
@@ -14,7 +15,7 @@ async function privateDirectory(directory: string, create = false): Promise<void
 }
 
 // Each HTTP tool call creates a fresh MCP server. Serialize concurrent requests here and
-// use the existing OS-held reservation for process crashes and separate server instances.
+// use OS-held reservations across process crashes and separate server instances.
 const queues = new Map<string, Promise<void>>();
 
 async function exclusive<T>(directory: string, run: () => Promise<T>): Promise<T> {
@@ -24,9 +25,7 @@ async function exclusive<T>(directory: string, run: () => Promise<T>): Promise<T
   queues.set(directory, queued);
   await previous;
   try {
-    const reservation = await acquireStateWriter(directory);
-    try { return await run(); }
-    finally { await new Promise<void>(resolve => reservation.close(() => resolve())); }
+    return await withGoalWriter(directory, run);
   } finally {
     if (queues.get(directory) === queued) queues.delete(directory);
     release();

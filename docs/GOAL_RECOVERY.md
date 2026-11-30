@@ -52,7 +52,7 @@ Browser preferences support a narrow, pre-enrolled form with an exact account, f
 
 ## Run the incident regressions
 
-From a source checkout on macOS with Chrome installed, build the node and run the four focused suites. They use disposable local services and a separate browser profile.
+From a source checkout on macOS with Chrome installed, build the node and run the focused suites. They use disposable local services and a separate browser profile.
 
 ```sh
 cd apps/reach-node
@@ -60,6 +60,7 @@ npm ci --ignore-scripts
 npm run build
 npx --no-install vitest run --maxWorkers=1 \
   test/goal-reconcile.integration.test.ts \
+  test/goal-checkpoint-writer.test.ts \
   test/goal-browser-recovery.integration.test.ts \
   test/goal-infra-recovery.test.ts \
   test/goal-infra-gated.integration.test.ts
@@ -73,4 +74,4 @@ npx --no-install vitest run --maxWorkers=1 \
 | T08, T12 | The health check uses the expected service and port. Parent and recursive DNS observations distinguish a wrong delegation from delayed visibility. |
 | T10 | Concurrent clients, a retry and an uncertain result cannot duplicate a save. A later intentional change has its own verification. |
 
-The setting and publication endpoints are local fixtures. The tunnel provider returns recorded-format test data. SSH and DNS checks use local protocol peers. The SSH exchange requires a working local OpenSSH test server. Browser coverage runs on macOS. Check the runner's skip counts before reporting which scenarios ran.
+The checkpoint suite also tests competing writers and unrelated local listeners. The setting and publication endpoints are local fixtures. The tunnel provider returns recorded-format test data. SSH and DNS checks use local protocol peers. The SSH exchange requires a working local OpenSSH test server. Browser coverage runs on macOS. Check the runner's skip counts before reporting which scenarios ran.

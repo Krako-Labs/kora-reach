@@ -8,6 +8,7 @@ import { ReachOAuthProvider } from "../src/oauth.js";
 import { loadConfig } from "../src/config.js";
 import { startHttpServer } from "../src/http-server.js";
 import { createServices } from "../src/mcp-server.js";
+import * as goalWriter from "../src/goal-checkpoint-writer.js";
 import * as infra from "../src/goal-infra-recovery.js";
 import { RecoveryCheckpoint } from "../src/goal-recovery-store.js";
 
@@ -94,6 +95,34 @@ describe("scoped goal reconciliation through an authenticated MCP request",()=>{
     const resumed=await (await connect(f)).call({goalId});
     expect(resumed.steps).toMatchObject([{id:"transfer",state:"blocked"},{id:"origin",state:"failed",code:"origin_identity_mismatch",ledger:{attempts:2,lastSuccessAt:previous}}]);
     expect(resumed.verifiedRequired).toBe(0);
+  });
+  it("returns a retryable first-request receipt when its writer is busy, preserving the plan and reported boundary", async () => {
+    const f = await fixture(), node = await connect(f);
+    vi.spyOn(goalWriter, "withGoalWriter").mockRejectedValueOnce(new goalWriter.GoalWriterBusy());
+    const args = {goalId:randomUUID(), steps:[{...transfer,required:false},health],
+      reportedDenials:[{stepId:"transfer",reason:"external_safety"}]};
+    const busy = await node.call(args);
+    expect(busy).toMatchObject({status:"incomplete",code:"goal_writer_busy",retryable:true,humanSteps:[],steps:[],
+      resume:{tool:"reach_goal_reconcile",arguments:{...args,expectedNodeId:busy.nodeId}}});
+    expect(f.evidence.reads).toBe(0);
+    const resumed = await node.call(busy.resume.arguments, busy.resume.tool);
+    expect(resumed.status).toBe("verified");
+    expect(resumed.steps).toMatchObject([{code:"external_safety",source:"host_report"},{state:"verified"}]);
+    expect(f.evidence.reads).toBe(1);
+  });
+  it("continues an independent check while a different request holds the browser writer", async () => {
+    const f = await fixture(), node = await connect(f);
+    const withWriter = goalWriter.withGoalWriter;
+    vi.spyOn(goalWriter, "withGoalWriter").mockImplementation((directory, run) => {
+      if (path.basename(directory) === "browser-writer") throw new goalWriter.GoalWriterBusy();
+      return withWriter(directory, run);
+    });
+    const res = await node.call({goalId:randomUUID(),steps:[{id:"save",action:{kind:"browser_apply",target:"prefs"}},health]});
+    expect(res.status).toBe("incomplete");
+    expect(res.humanSteps).toEqual([]);
+    expect(res.steps).toMatchObject([{state:"pending",code:"goal_writer_busy",source:"coordination",ledger:null,retryable:true},
+      {state:"verified",source:"reach_observation"}]);
+    expect(f.evidence.reads).toBe(1);
   });
   it("T07 distinguishes a registered tunnel, disconnected connector and wrong origin; gated work stays undispatched",async()=>{
     const f=await fixture(), node=await connect(f);

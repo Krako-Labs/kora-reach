@@ -5,6 +5,7 @@ import type { AppConfig } from "./config.js";
 import type { McpServices } from "./mcp-server.js";
 import { PolicyDenied, type WorkspacePolicy } from "./workspace-policy.js";
 import { runAuditedTool } from "./tool-result.js";
+import { GoalWriterBusy } from "./goal-checkpoint-writer.js";
 import { RecoveryCheckpoint } from "./goal-recovery-store.js";
 import { browserActionSchema, inspectBrowserGoal, inspectBrowserGoalReadOnly } from "./goal-browser-recovery.js";
 import { infraActionSchema, inspectInfraGoal } from "./goal-infra-recovery.js";
@@ -70,6 +71,7 @@ const needsReconciliation = new Set(["browser_session_refresh_required", "browse
   "browser_independent_receipt_required", "target_not_yet_bound_to_goal"]);
 
 function evidenceLayer(step: PlanStep, source: string, code: string): string {
+  if (source === "coordination") return "local_goal_writer";
   if (source === "dependency") return "dependency";
   if (step.action.kind === "external_transfer") return "external_host";
   if (code.includes("policy_denied")) return "reach_policy";
@@ -82,6 +84,7 @@ function evidenceLayer(step: PlanStep, source: string, code: string): string {
 }
 
 function followUp(outcome: GoalObservation, source: string): string {
+  if (source === "coordination") return "retry_the_same_goal_on_the_original_connector";
   if (source === "dependency") return "verify_prerequisites_first";
   if (source === "host_report") return "respect_scope_and_continue_other_steps";
   if (source === "unobserved") return "inspect_external_receipt_without_replaying_transfer";
@@ -135,7 +138,7 @@ export function registerGoalReconciliation(server: McpServer, config: AppConfig,
       const inspectStep = async (step: PlanStep) => {
         await assertAdmission(policy, auth);
         let outcome: GoalObservation;
-        let source: "reach_observation" | "host_report" | "dependency" | "unobserved";
+        let source: "reach_observation" | "host_report" | "dependency" | "unobserved" | "coordination";
         const prerequisites = step.after.filter(id => current.get(id)?.state !== "verified");
         if (prerequisites.length) {
           outcome = { state: "pending", code: "prerequisite_unverified" };
@@ -187,8 +190,13 @@ export function registerGoalReconciliation(server: McpServer, config: AppConfig,
             }
             outcome = observation.parse(outcome);
           } catch (error) {
-            outcome = error instanceof PolicyDenied ? { state: "blocked", code: "device_policy_denied" }
-              : { state: "pending", code: "observation_unavailable" };
+            if (error instanceof GoalWriterBusy) {
+              source = "coordination";
+              outcome = {state:"pending", code:"goal_writer_busy"};
+            } else {
+              outcome = error instanceof PolicyDenied ? { state: "blocked", code: "device_policy_denied" }
+                : { state: "pending", code: "observation_unavailable" };
+            }
           }
         }
         const timestamp = new Date().toISOString();
@@ -204,7 +212,7 @@ export function registerGoalReconciliation(server: McpServer, config: AppConfig,
         }
         current.set(step.id, outcome);
         return { id: step.id, operation: step.action.kind, required: step.required, ...outcome, source, layer: evidenceLayer(step, source, outcome.code), observedAt: source === "reach_observation" ? timestamp : null,
-          retryable: retryableReads.has(outcome.code), nextAction: followUp(outcome, source), prerequisites, scopeId: checkpoint.hash([step.action, record.bindings[step.id] ?? null]), ledger: row ?? null };
+          retryable: source === "coordination" || retryableReads.has(outcome.code), nextAction: followUp(outcome, source), prerequisites, scopeId: checkpoint.hash([step.action, record.bindings[step.id] ?? null]), ledger: row ?? null };
       };
       const byId = new Map<string, Awaited<ReturnType<typeof inspectStep>>>();
       for (const step of ordered) byId.set(step.id, await inspectStep(step));
@@ -239,7 +247,19 @@ export function registerGoalReconciliation(server: McpServer, config: AppConfig,
         verifiedRequired: required.filter(s => s.state === "verified").length, totalRequired: required.length,
         humanSteps, deferredHumanSteps: hasRecoverableWork ? intervention : [], steps: results };
     };
-    return readOnly ? checkpoint.inspect(run) : checkpoint.update(Boolean(args.steps), run);
+    if (readOnly) return checkpoint.inspect(run);
+    try {
+      return await checkpoint.update(Boolean(args.steps), run);
+    } catch (error) {
+      if (!(error instanceof GoalWriterBusy)) throw error;
+      await assertAdmission(policy, auth);
+      // A concurrent writer may have kept a first plan or a new denial from being recorded.
+      // Retain those arguments in this receipt; the idempotent entry point validates them on retry.
+      return {goalId: args.goalId, nodeId: node, status: "incomplete", code: "goal_writer_busy", retryable: true,
+        nextAction: "retry_the_same_goal_on_the_original_connector",
+        resume: {tool: "reach_goal_reconcile", arguments: {...args, expectedNodeId: node}, connector: "reuse_the_original_host_connector"},
+        steps: [], humanSteps: []};
+    }
   };
   server.registerTool("reach_goal_reconcile", {
     title: "Run and verify the available steps of a scoped goal",
