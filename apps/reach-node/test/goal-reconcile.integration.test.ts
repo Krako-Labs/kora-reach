@@ -43,13 +43,13 @@ async function connect(f: Awaited<ReturnType<typeof fixture>>, token: string=f.t
   const cfg=loadConfig({KRAKO_REACH_PROFILE:"server",MCP_HOST:"127.0.0.1",MCP_AUTH_TOKEN:token,MCP_DEFAULT_CWD:f.workspace,
     ...(useOAuth ? {MCP_OAUTH_ENABLED:"true", MCP_OAUTH_APPROVAL_KEY:randomUUID(), MCP_PUBLIC_URL:"http://127.0.0.1:34567"} : {}),
     ...(withPolicy ? {KRAKO_REACH_POLICY_FILE:f.policy} : {}),KRAKO_REACH_STATE_DIR:f.state,MCP_OAUTH_STATE_FILE:path.join(f.root,"oauth.json")},f.root);
+  let credentials: { access_token: string } = { access_token: token };
   let clientId: string | undefined;
   if (useOAuth) {
     const issuer = new ReachOAuthProvider(cfg);
     const client = await issuer.clientsStore.registerClient({redirect_uris:["http://localhost/callback"],token_endpoint_auth_method:"none"});
     clientId = client.client_id;
-    const pair = await issuer.clientsStore.issueTokenPair(clientId,["mcp:tools"],cfg.oauthResourceUrl!);
-    token = pair.access_token;
+    credentials = await issuer.clientsStore.issueTokenPair(clientId,["mcp:tools"],cfg.oauthResourceUrl!);
   }
   cfg.port=0;
   const node=await startHttpServer(cfg,createServices(cfg));
@@ -62,7 +62,7 @@ async function connect(f: Awaited<ReturnType<typeof fixture>>, token: string=f.t
   let id=0;
   async function raw(args: unknown, authenticated=true, name="reach_goal_reconcile") {
     const result=await fetch(baseUrl+cfg.endpoint,{
-      method:"POST",headers:{"Content-Type":"application/json",Accept:"application/json, text/event-stream",...(authenticated?{Authorization:"Bearer "+token}:{})},
+      method:"POST",headers:{"Content-Type":"application/json",Accept:"application/json, text/event-stream",...(authenticated?{Authorization:"Bearer "+credentials.access_token}:{})},
       body:JSON.stringify({jsonrpc:"2.0",id:++id,method:"tools/call",params:{name,arguments:args}})
     });
     return {status:result.status,body:await result.json()};
@@ -74,7 +74,7 @@ async function connect(f: Awaited<ReturnType<typeof fixture>>, token: string=f.t
   }
   const revoke = async () => {
     if (!clientId) throw Error("No OAuth fixture configured");
-    const res = await fetch(baseUrl+"/revoke",{method:"POST",body:new URLSearchParams({client_id:clientId,token})});
+    const res = await fetch(baseUrl+"/revoke",{method:"POST",body:new URLSearchParams({client_id:clientId,token:credentials.access_token})});
     expect(res.status).toBe(200);
   };
   return {raw,call,close,revoke,baseUrl};
