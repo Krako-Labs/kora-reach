@@ -286,11 +286,11 @@ describe("M4 durable local jobs", () => {
     const f = await fixture();
     const job = await f.jobs.start("printf ready");
     await until(f.jobs, job.id, "succeeded");
-    // The current writer can expose terminal memory before its atomic save
-    // completes. Compare metadata only after that writer persists completion.
+    // The owner may still publish artifact metadata after terminal status.
+    // Compare bytes only after its final discovery record has reached disk.
     await expect.poll(() => stored(f.state, job.id), { timeout: 5000 })
-      .toMatchObject({ status: "succeeded", recovery: "terminal", exitCode: 0 });
-    await expect.poll(async () => (await f.jobs.get(job.id)).artifactDiscovery?.state).not.toBe("pending");
+      .toMatchObject({ status: "succeeded", recovery: "terminal", exitCode: 0,
+        artifactDiscovery: { state: "available" } });
     const before = await readFile(path.join(f.state, "jobs.json"), "utf8");
     await expect(f.open()).rejects.toThrow("reservation is occupied");
     const alias = path.join(f.root, "alias");
