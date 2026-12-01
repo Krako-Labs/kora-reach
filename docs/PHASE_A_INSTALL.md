@@ -1,5 +1,9 @@
 # KORA Reach Phase A - Mac install
 
+**Connecting from ChatGPT Work today?** In a checkout that includes the Work installer, run `npm run setup:work` on the device. Follow its remote custom MCP link and compare the node ID in Work. [Current Work setup](LINUX_SETUP.md#connect-web-chat)
+
+The steps below document the v0.2.0 Mac preview.
+
 For macOS 13+ with Node.js 22+ and Git.
 
 The **v0.2.0 source release** includes a separately installed MCP preview

@@ -16,8 +16,16 @@ export function successResult(data: Record<string, unknown>): CallToolResult {
 // Do not include user paths, configured roots or policy internals in these hints.
 function actionableErrorDetails(error: unknown): Record<string, unknown> | undefined {
   if (error instanceof PolicyDenied) {
+    if (error.code === "POLICY_CHANGED") return {
+      code: error.code, retryable: false, suggestedAction: "A controlled node reload must apply the operator's current policy.",
+    };
+    if (error.code === "WORKSPACE_ISOLATION_UNAVAILABLE") return {
+      code: error.code, retryable: false,
+      suggestedAction: "Use admitted direct file tools for file work. A host command cannot satisfy the requested isolation.",
+    };
     return {
       code: "WORKSPACE_DENIED",
+      ...(error.scopeReason ? { scopeReason: error.scopeReason } : {}),
       retryable: false,
       suggestedAction: "Inspect the effective access mode and the intended path authorization. This denial is not a host outage. Do not bypass a deliberate workspace restriction with shell execution; use another capability only when separately authorized, or stop and report.",
     };

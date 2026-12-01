@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 
 import type { AppConfig } from "./config.js";
+import { admitHostExecution, canReadExecutionDetails, executionScopeSchema } from "./workspace-policy.js";
 import { FileService } from "./file-service.js";
 import { ProcessManager } from "./process-manager.js";
 import { runScript } from "./script-runner.js";
@@ -23,7 +24,11 @@ function accessPrefix(fileService: FileService): string {
   return "";
 }
 
-function processResult(result: Awaited<ReturnType<ProcessManager["read"]>>): Record<string, unknown> {
+export function processResult(result: Awaited<ReturnType<ProcessManager["read"]>>, files: FileService): Record<string, unknown> {
+  if (!canReadExecutionDetails(files.policy, result.cwd)) return {
+    sessionId: result.sessionId, running: result.running, completed: !result.running, exitCode: result.exitCode,
+    startedAt: result.startedAt, endedAt: result.endedAt, contentAccess: "withheld",
+  };
   return {
     ...result,
     completed: !result.running,
@@ -35,19 +40,25 @@ export function registerExecTools(
   config: AppConfig,
   processManager: ProcessManager,
   fileService: FileService,
+  exposeHostExecution = fileService.policy?.allowExecution ?? true,
 ): void {
+  const registerExecution = exposeHostExecution ? server.registerTool.bind(server) : undefined;
+  const hostAuthority = fileService.policy?.restricted
+    ? "The starting directory must be admitted. The enabled process runs with the service account's host permissions; Reach does not isolate its filesystem or network. "
+    : "The enabled process runs with the service account's host permissions, including filesystem and network access. ";
   const environmentSchema = z
     .record(z.string(), z.string())
     .optional()
     .describe("Environment variables added to or overriding the server process environment.");
 
-  server.registerTool(
+  registerExecution?.(
     "exec_command",
     {
       title: "Execute command",
       description:
-        accessPrefix(fileService) + "Run an unrestricted shell command on the host. The command inherits the MCP server's full OS permissions, environment, filesystem, and network access. Returns output immediately when complete or a process session ID when still running.",
+        hostAuthority + "Run a shell command. Returns output immediately when complete or a process session ID when still running.",
       inputSchema: {
+        executionScope: executionScopeSchema.optional(),
         cmd: z.string().min(1).describe("Shell command or script to execute."),
         workdir: z
           .string()
@@ -87,6 +98,7 @@ export function registerExecTools(
       annotations: fullAccessAnnotations,
     },
     async ({
+      executionScope,
       cmd,
       workdir,
       shell,
@@ -98,7 +110,7 @@ export function registerExecTools(
       maxOutputBytes,
     }) =>
       runAuditedTool(fileService.audit, "exec_command", async () => {
-        fileService.policy?.execution();
+        admitHostExecution(fileService.policy, executionScope);
         const cwd = fileService.resolve(".", workdir);
         const executable = shell || config.defaultShell;
         const sessionId = processManager.start({
@@ -114,17 +126,18 @@ export function registerExecTools(
         const result = await processManager.read(sessionId, {
           maxOutputBytes,
         });
-        return processResult(result);
+        return processResult(result, fileService);
       }),
   );
 
-  server.registerTool(
+  registerExecution?.(
     "run_script",
     {
       title: "Run script",
       description:
-        accessPrefix(fileService) + "Write a supplied script to a temporary executable file and run it with Bash, sh, Node.js, Python, or an arbitrary interpreter. Execution is unrestricted and has the MCP server's full host permissions.",
+        hostAuthority + "Write a supplied script to a temporary executable file and run it with Bash, sh, Node.js, Python, or an arbitrary interpreter.",
       inputSchema: {
+        executionScope: executionScopeSchema.optional(),
         runtime: z
           .enum(["bash", "sh", "node", "python", "custom"])
           .default("bash")
@@ -171,6 +184,7 @@ export function registerExecTools(
       annotations: fullAccessAnnotations,
     },
     async ({
+      executionScope,
       runtime,
       script,
       workdir,
@@ -185,7 +199,7 @@ export function registerExecTools(
       keepScript,
     }) =>
       runAuditedTool(fileService.audit, "run_script", async () => {
-        fileService.policy?.execution();
+        admitHostExecution(fileService.policy, executionScope);
         const result = await runScript(processManager, {
           runtime,
           script,
@@ -200,17 +214,18 @@ export function registerExecTools(
           maxOutputBytes,
           keepScript,
         });
-        return processResult(result);
+        return processResult(result, fileService);
       }),
   );
 
-  server.registerTool(
+  registerExecution?.(
     "write_stdin",
     {
       title: "Write to process stdin",
       description:
         accessPrefix(fileService) + "Write text to an existing process session, optionally close stdin, then return new output.",
       inputSchema: {
+        executionScope: executionScopeSchema.optional(),
         sessionId: z.string().uuid(),
         chars: z.string().default(""),
         closeStdin: z.boolean().default(false),
@@ -225,9 +240,10 @@ export function registerExecTools(
       },
       annotations: fullAccessAnnotations,
     },
-    async ({ sessionId, chars, closeStdin, afterSeq, yieldTimeMs, maxOutputBytes }) =>
+    async ({ executionScope, sessionId, chars, closeStdin, afterSeq, yieldTimeMs, maxOutputBytes }) =>
       runAuditedTool(fileService.audit, "write_stdin", async () => {
-        fileService.policy?.execution();
+        admitHostExecution(fileService.policy, executionScope);
+        fileService.resolve(processManager.workingDirectory(sessionId));
         await processManager.write(sessionId, chars, closeStdin);
         if (closeStdin) {
           await processManager.waitForExit(sessionId, yieldTimeMs);
@@ -237,7 +253,7 @@ export function registerExecTools(
           waitMs: closeStdin ? 0 : yieldTimeMs,
           maxOutputBytes,
         });
-        return processResult(result);
+        return processResult(result, fileService);
       }),
   );
 
@@ -273,6 +289,7 @@ export function registerExecTools(
             waitMs,
             maxOutputBytes,
           }),
+          fileService,
         ),
       ),
   );
@@ -292,7 +309,7 @@ export function registerExecTools(
     },
     async ({ sessionId, signal, graceMs }) =>
       runAuditedTool(fileService.audit, "terminate_process", async () =>
-        processResult(await processManager.terminate(sessionId, signal, graceMs)),
+        processResult(await processManager.terminate(sessionId, signal, graceMs), fileService),
       ),
   );
 
@@ -309,6 +326,10 @@ export function registerExecTools(
         openWorldHint: false,
       },
     },
-    async () => runTool(() => ({ processes: processManager.list() })),
+    async () => runTool(() => ({ processes: processManager.list().map(session =>
+      canReadExecutionDetails(fileService.policy, session.cwd) ? session : {
+        sessionId: session.sessionId, running: session.running, startedAt: session.startedAt,
+        endedAt: session.endedAt, exitCode: session.exitCode, contentAccess: "withheld",
+      }) })),
   );
 }

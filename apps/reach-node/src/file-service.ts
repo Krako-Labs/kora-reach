@@ -27,6 +27,7 @@ import { errorMessage } from "./errors.js";
 import type { WorkspacePolicy } from "./workspace-policy.js";
 import { ReachAudit } from "./reach-audit.js";
 import { expandPath } from "./paths.js";
+import { stageOutput } from "./staged-delivery.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -347,6 +348,10 @@ export class FileService {
       totalBytes: info.size,
       mode,
     };
+  }
+
+  async stageNewFile(content: string, encoding: FileContentEncoding): Promise<Record<string, unknown>> {
+    return stageOutput(this, decodeContent(content, encoding), encoding, this.#options.maxChunkBytes);
   }
 
   async uploadChunk(

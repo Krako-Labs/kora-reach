@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { atomicJson, durableLink } from "./reach-durability.js";
 import type { AppConfig } from "./config.js";
 
 export const REACH_NODE_SCHEMA_VERSION = 1 as const;
@@ -97,29 +98,31 @@ export class ReachNodeRegistry {
   }
 
   static async open(config: AppConfig): Promise<ReachNodeRegistry> {
-    await mkdir(config.reachStateDirectory, { recursive: true });
+    await mkdir(config.reachStateDirectory, { recursive: true, mode: 0o700 });
     const identityFile = path.join(config.reachStateDirectory, "node.json");
     const registryFile = path.join(config.reachStateDirectory, "nodes.json");
     const now = new Date().toISOString();
-    let identity: ReachNodeIdentity;
-    try {
-      const stored = JSON.parse(await readFile(identityFile, "utf8")) as unknown;
+    async function readIdentity(): Promise<ReachNodeIdentity> {
+      const stored: unknown = JSON.parse(await readFile(identityFile, "utf8"));
       if (!validIdentity(stored)) throw new Error("Stored Reach node identity is invalid");
-      identity = { ...stored, name: config.reachNodeName, lastStartedAt: now };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      identity = {
-        schemaVersion: REACH_NODE_SCHEMA_VERSION,
-        protocolVersion: REACH_PROTOCOL_VERSION,
-        id: `node_${randomUUID()}`,
-        name: config.reachNodeName,
-        platform: os.platform(),
-        arch: os.arch(),
-        createdAt: now,
-        lastStartedAt: now,
-      };
+      return stored;
     }
-    await ReachNodeRegistry.#atomicWrite(identityFile, identity);
+    let stored: ReachNodeIdentity;
+    try { stored = await readIdentity(); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const proposed: ReachNodeIdentity = {
+        schemaVersion: REACH_NODE_SCHEMA_VERSION, protocolVersion: REACH_PROTOCOL_VERSION,
+        id: "node_" + randomUUID(), name: config.reachNodeName, platform: os.platform(),
+        arch: os.arch(), createdAt: now, lastStartedAt: now,
+      };
+      const pending = identityFile + "." + randomUUID() + ".candidate";
+      await atomicJson(pending, proposed);
+      try { stored = await durableLink(pending, identityFile) ? proposed : await readIdentity(); }
+      finally { await unlink(pending); }
+    }
+    const identity = { ...stored, name: config.reachNodeName, lastStartedAt: now };
+    await atomicJson(identityFile, identity);
     const registry = new ReachNodeRegistry(identity, registryFile);
     await registry.#restore();
     return registry;
@@ -216,15 +219,10 @@ export class ReachNodeRegistry {
   }
 
   async #persist(): Promise<void> {
-    await ReachNodeRegistry.#atomicWrite(this.#registryFile, {
+    await atomicJson(this.#registryFile, {
       version: 1,
       nodes: [...this.#nodes.values()],
     } satisfies StoredRegistry);
   }
 
-  static async #atomicWrite(filePath: string, value: unknown): Promise<void> {
-    const temporary = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-    await rename(temporary, filePath);
-  }
 }

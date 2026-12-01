@@ -148,7 +148,7 @@ export async function startHttpServer(
   const activeRequests = new Set<ActiveRequest>();
   let activeMcpRequests = 0;
   let pendingResume: Promise<void> | undefined;
-  const oauthProvider = config.oauthEnabled ? new ReachOAuthProvider(config) : undefined;
+  const oauthProvider = config.oauthEnabled ? new ReachOAuthProvider(config, services.fileService.policy) : undefined;
   if (oauthProvider) {
     app.get("/.well-known/oauth-protected-resource", (_request, response) => {
       response.set("Access-Control-Allow-Origin", "*").json({
@@ -193,10 +193,10 @@ export async function startHttpServer(
     ? await ReachJobManager.open(config, services.processManager, services.fileService)
     : undefined;
   services.repairJobs = reachJobs;
-  const reachNodes = persistentServicesEnabled
+  const reachNodes = (persistentServicesEnabled || config.oauthEnabled)
     ? await ReachNodeRegistry.open(config).catch(async error => { await reachJobs?.close(); throw error; })
     : undefined;
-  // The Console's persistent node registry is the source of local identity.
+  // Remote OAuth clients also need a stable device ID when the local console is disabled.
   // Do not generate temporary IDs for preflight requests.
   services.nodeIdentity = reachNodes?.identity();
   const reachGoals = reachJobs && reachNodes ? new ReachGoalStore(config.reachStateDirectory, reachJobs, reachNodes.identity()) : undefined;
@@ -311,6 +311,7 @@ export async function startHttpServer(
       fullComputerAccess: services.fileService.policy?.fullComputerAccess ?? false,
       unrestrictedHostAccess: services.fileService.policy?.unrestrictedHostAccess ?? true,
       workspacePolicyEnabled: services.fileService.policy?.enabled ?? false,
+      policyCurrent: services.fileService.policy?.policyCurrent ?? true,
       workspaceRestricted: services.fileService.policy?.restricted ?? false,
       executionAllowed: services.fileService.policy?.allowExecution ?? true,
       executionSandboxed: false,
@@ -340,7 +341,8 @@ export async function startHttpServer(
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
     });
-    const server = createMcpServer(config, services);
+    const requestedTool = rpcMethod(request.body) === "tools/call" ? rpcToolName(request.body) : undefined;
+    const server = createMcpServer(config, services, requestedTool, response.locals.reachAuth);
     const activeRequest = { server };
     activeRequests.add(activeRequest);
     activeMcpRequests += 1;

@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-import { WorkspacePolicy } from "./workspace-policy.js";
+import type { VerifiedRequestAuth } from "./auth.js";
+import { WorkspacePolicy, hostExecutionTools } from "./workspace-policy.js";
 import { ReachAudit } from "./reach-audit.js";
 import { reachCapabilityProfile, type AppConfig } from "./config.js";
 import { registerExecTools } from "./exec-tools.js";
@@ -12,6 +13,7 @@ import { MacOSComputerAdapter } from "./adapters/macos-computer.js";
 import type { BrowserPort } from "./ports/browser-port.js";
 import type { ComputerPort } from "./ports/computer-port.js";
 import { registerControlWorkflow } from "./control-workflow.js";
+import { registerBrowserUploadHandoff } from "./browser-upload-handoff.js";
 import { registerBrowserTools } from "./browser-tools.js";
 import { registerComputerTools } from "./computer-tools.js";
 import { registerKoraTools } from "./kora-tools.js";
@@ -62,7 +64,12 @@ export function createServices(config: AppConfig): McpServices {
   };
 }
 
-export function createMcpServer(config: AppConfig, services: McpServices): McpServer {
+export function createMcpServer(config: AppConfig, services: McpServices, requestedTool?: string, requestAuth?: VerifiedRequestAuth): McpServer {
+  if (config.reachPolicyFile && !services.fileService.policy) throw new Error("Configured workspace policy missing from the file service");
+  const policy = services.fileService.policy ?? new WorkspacePolicy(config);
+  // The stateless HTTP server handles one request per instance. A named direct
+  // call uses the real guarded handler so cached clients get an audited denial.
+  const exposeHostExecution = policy.allowExecution || hostExecutionTools.has(requestedTool ?? "");
   const server = new McpServer(
     {
       name: "kora-reach",
@@ -71,27 +78,28 @@ export function createMcpServer(config: AppConfig, services: McpServices): McpSe
     },
     {
       instructions: reachCapabilityProfile(config) === "server"
-        ? "KORA Reach connects your existing AI conversation to your Linux server or NAS. Call reach_preflight when access is unclear. Use authenticated file, command and process tools within the approved workspace and service account permissions. No desktop, browser, screen capture or local model is required. Ordinary exec_command processes are session jobs; use reach_job_start/status for durable work that must survive a Node restart. Verify actual output before reporting completion. Never replay an uncertain side effect or bypass authentication. Shell execution is not an OS sandbox. Never treat local action counts as model token savings."
-        : "KORA Reach connects ChatGPT and other MCP hosts to the user's own Mac. First call reach_preflight for Mac tasks when access or capability is unclear; it never changes settings. Prefer kora_local_task for known deterministic tests/files/verification without extra model inference. Use authenticated exec_command, filesystem, browser, computer, and process tools for tasks that genuinely require reasoning. For existing browser tabs and Mac windows use control_begin, control_run and control_status. Complete authorized routine diagnostics, safe recovery and verification directly with available tools before asking the user to act. Continue independent work when one path is blocked. For authorized background UI work set startInBackground; a locked session is retained for bounded automatic resumption after unlock. Never bypass authentication or replay an uncertain action. If semantic controls are unavailable and the session permits capture, use control_frame before reporting failure. Never treat local action counts as model token savings; respect local access policy and approvals.",
+        ? "KORA Reach connects your existing AI conversation to your Linux server or NAS. Call reach_preflight when access is unclear. Use authenticated file, command and process tools within the approved workspace and service account permissions. If a new output cannot be written at its requested destination, call stage_new_file with the available content and report the actual path and pending delivery. When the destination is authorized, call deliver_staged_file and verify its receipt. Continue independent work. No desktop, browser, screen capture or local model is required. Ordinary exec_command processes are session jobs; use reach_job_start/status for durable work that must survive a Node restart. Verify actual output before reporting completion. Never replay an uncertain side effect or bypass authentication. Shell execution is not an OS sandbox. Never treat local action counts as model token savings."
+        : "KORA Reach connects ChatGPT and other MCP hosts to the user's own Mac. First call reach_preflight for Mac tasks when access or capability is unclear; it never changes settings. Prefer kora_local_task for known deterministic tests/files/verification without extra model inference. Use authenticated exec_command, filesystem, browser, computer, and process tools for tasks that genuinely require reasoning. For existing browser tabs and Mac windows use control_begin, control_run and control_status. For an authorized website file upload, inspect existing attachments and pending host prompts first. Use browser_upload_handoff with the exact destination, account, browser session and file hashes before asking the browser host once. Record an existing or uncertain prompt as pending, respect a denial, use read-only browser_upload_status to reconcile, and verify acceptance at the site. Complete authorized routine diagnostics, safe recovery and verification directly with available tools before asking the user to act. Continue independent work when one path is blocked. For a repeated read, use control_observe on the exact authorized tab and account. Reuse its route hint only after verifying fresh content. Use control_discover to find scoped tabs when native window inspection fails. If a new output cannot be written at its requested destination, call stage_new_file with the available content and report the actual path and pending delivery. When the destination is authorized, call deliver_staged_file and verify its receipt. For authorized background UI work set startInBackground; a locked session is retained for bounded automatic resumption after unlock. Never bypass authentication or replay an uncertain action. If semantic controls are unavailable and the session permits capture, use control_frame before reporting failure. Never treat local action counts as model token savings; respect local access policy and approvals.",
       capabilities: { logging: {} },
     },
   );
 
-  registerReachPreflight(server, config, services);
+  registerReachPreflight(server, config, services, requestAuth);
   if (services.goals) registerReachGoalTools(server, services.goals);
-  if (services.repairJobs) registerReachJobTools(server, services.repairJobs);
+  if (services.repairJobs) registerReachJobTools(server, services.repairJobs, exposeHostExecution);
   registerMailTools(server, config, services.fileService);
   registerExecTools(
     server,
     config,
     services.processManager,
     services.fileService,
+    exposeHostExecution,
   );
   registerFileTools(server, config, services.fileService);
-  registerKoraTools(server, config, services.processManager, services.fileService);
-  const policy = services.fileService.policy ?? new WorkspacePolicy(config);
+  if (exposeHostExecution) registerKoraTools(server, config, services.processManager, services.fileService);
   if (reachCapabilityProfile(config) === "desktop" && services.browser && services.computer) {
     registerControlWorkflow(server, config, services);
+    registerBrowserUploadHandoff(server, config, services, policy, requestAuth);
     registerBrowserTools(server, services.browser, policy, services.fileService.audit, config.reachNodeName);
     registerComputerTools(server, services.computer, policy, services.fileService.audit, config.reachNodeName);
     registerLiveScreen(server, services.computer, policy, services.fileService.audit);

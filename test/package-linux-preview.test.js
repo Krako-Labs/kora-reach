@@ -20,13 +20,19 @@ async function fixture() {
     "apps/reach-node/scripts/build-ui.mjs": "// fixture UI builder\n",
     "apps/reach-node/src/server.ts": "export const fixture = true;\n",
     "apps/reach-node/src/mail-tools.ts": "export const configured = false;\n",
+    "apps/reach-node/src/staged-file.py": "# staging fixture\n",
+    "apps/reach-node/dist/src/staged-file.py": "# staging fixture\n",
     "apps/reach-node/src/reach-runner.mjs": "// fixture detached runner\n",
     "apps/reach-node/dist/src/server.js": "export const fixture = true;\n",
     "apps/reach-node/dist/src/mail-tools.js": "export const configured = false;\n",
     "apps/reach-node/dist/src/reach-runner.mjs": "// fixture detached runner\n",
     "bin/kora.js": "// fixture CLI\n",
     "src/core.js": "// fixture core\n",
+    "scripts/setup-work.mjs": "// fixture Work entry point\n",
     "scripts/setup-linux.mjs": "// fixture setup\n",
+    "scripts/chatgpt-work.mjs": "// fixture web connection\n",
+    "scripts/tailscale-apt-source.py": "# fixture signed source installer\n",
+    "scripts/tailscale-status.mjs": "// fixture private recovery check\n",
     "scripts/doctor-linux.mjs": "// fixture read-only doctor\n",
     "scripts/access-doctor.mjs": "// fixture access doctor\n",
     "scripts/package-linux-preview.mjs": "// fixture packaging source\n",
@@ -57,6 +63,7 @@ test("server package needs no mail helper and includes both Linux diagnostics", 
   try {
     const before = await collectPreviewInputs(f.root);
     assert.ok(before.runtimeSource.includes("scripts/doctor-linux.mjs"));
+    assert.ok(before.built.files.some(file => file.path === "apps/reach-node/dist/src/staged-file.py"));
     assert.ok(before.runtimeSource.includes("scripts/access-doctor.mjs"));
     assert.ok(before.source.files.some(file => file.path === "apps/reach-node/scripts/build-server.mjs"));
     assert.equal(before.runtimeSource.some(name => name.startsWith("apps/reach-mail/")), false);
@@ -140,5 +147,13 @@ test("compiled output without a matching source file blocks packaging", async ()
   try {
     await f.put("apps/reach-node/dist/src/unknown.js", "// stale generated output\n");
     await assert.rejects(collectPreviewInputs(f.root), /unknown\.js/);
+  } finally { await f.dispose(); }
+});
+
+test("Linux packaging refuses a stale staged-file helper", async () => {
+  const f = await fixture();
+  try {
+    await f.put("apps/reach-node/dist/src/staged-file.py", "# older helper\n");
+    await assert.rejects(collectPreviewInputs(f.root), /staged-file\.py differs/);
   } finally { await f.dispose(); }
 });

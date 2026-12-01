@@ -24,7 +24,7 @@
   <a href="#verified-example">Real example</a> ·
   <a href="#capabilities-and-status">Capabilities</a> ·
   <a href="#web-chat-as-the-last-mile-ui">Web Chat architecture</a> ·
-  <a href="#chatgpt-and-mac-setup">Connect a Mac</a> ·
+  <a href="#connect-chatgpt-work-to-your-device">Connect ChatGPT Work</a> ·
   <a href="#safety-and-limits">Safety</a>
 </p>
 
@@ -40,6 +40,26 @@
 <br />
 
 ## Quick start
+
+### Connect ChatGPT Work to your device
+
+To start from Work, ask “Connect this computer to this Work conversation with KORA Reach.” To start on the device, run the commands below. The [PR #6 installer preview](https://github.com/Krako-Labs/kora-reach/pull/6) supports macOS and Ubuntu and requires Git and Node.js 22.12+ with npm.
+
+```bash
+git clone --single-branch --branch fix/web-onboarding-recovery-20261127 https://github.com/Krako-Labs/kora-reach.git kora-reach-work
+cd kora-reach-work
+npm run setup:work
+```
+
+Setup reuses a saved endpoint or asks before publishing a new Tailscale Funnel. On Ubuntu it can install Tailscale. On a Mac, install Tailscale and sign in first if you choose Funnel. To use your own dedicated HTTPS endpoint, run `npm run setup:work -- --chatgpt-url https://your-host.example/mcp`. If Funnel publication pauses for sign-in or approval, finish that step and resume with `npm run setup:work -- --public-funnel`.
+
+1. Open the link printed by setup and add or reuse the **remote custom MCP** connection in ChatGPT with **OAuth**.
+2. Enter the device approval key in the approval form. The installer prints its local file path. In an interactive terminal on the device, `npm run setup:work -- --copy-approval-key` can copy it to the clipboard. Keep the key out of chat.
+3. In Work, select the connection and ask it to run `reach_preflight`. Setup is complete when the returned `node.id` matches the ID printed on your device.
+
+[Connection options and troubleshooting](docs/LINUX_SETUP.md#connect-web-chat) · [Repeated browser upload prompts](docs/CHATGPT_FIRST_MCP.md#repeated-browser-upload-prompts)
+
+### Run the released CLI locally
 
 **1. Install the released CLI** — requires Node.js 22.12+ and Git.
 
@@ -163,7 +183,7 @@ Supported test detection: npm, pnpm, bun, pytest, Cargo, and Go.
 
 The **v0.2.0 Mac-control developer preview** keeps ChatGPT Web as the user-facing conversation and sends approved actions to a user-owned Mac through an authenticated MCP service. It includes browser and native Mac tools, a local Console, and limited, persisted Goal status. It does not create a second KORA chat application.
 
-**For a fresh Mac installation**, start with the setup check:
+**For the tagged v0.2.0 Mac preview**, run the setup check on a fresh installation.
 
 ```bash
 git clone --branch v0.2.0 https://github.com/Krako-Labs/kora-reach.git

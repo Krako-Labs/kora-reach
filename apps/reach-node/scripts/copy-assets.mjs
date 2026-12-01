@@ -4,6 +4,7 @@ await mkdir("dist/src/console", { recursive: true });
 await cp("src/console", "dist/src/console", { recursive: true });
 
 await cp("src/reach-runner.mjs", "dist/src/reach-runner.mjs");
+await cp("src/staged-file.py", "dist/src/staged-file.py");
 
 const serverOnly = process.argv.includes("--server") || process.env.KRAKO_REACH_PROFILE === "server";
 if (!serverOnly) await import("./build-ui.mjs");
