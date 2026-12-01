@@ -1,0 +1,9 @@
+{
+  "dependencies": {
+    ".github/workflows/reach-linux.yml": [
+      "test/setup-linux.test.js",
+      "apps/reach-node/test/goal-infra-recovery.test.ts",
+      "apps/reach-node/test/goal-reconcile.integration.test.ts"
+    ]
+  }
+}

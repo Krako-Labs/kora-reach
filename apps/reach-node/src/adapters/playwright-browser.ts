@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { observeGoalPage, reconcileGoalPage } from "./goal-page.js";
+import type { GoalBrowserAction } from "../goal-browser-recovery.js";
 import { FileEvidence } from "../file-evidence.js";
 import { randomUUID } from "node:crypto";
 import { access, open, link, rm } from "node:fs/promises";
@@ -191,6 +193,14 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
     const connected = await this.#ensureConnected();
     for (const context of connected.contexts()) for (const page of context.pages()) if (!this.#pageIds.has(page)) this.#admitPage(page);
     return Promise.all([...this.#tabs].map(async ([id, page]) => ({ ...tab(page, id), title: await page.title() })));
+  }
+
+  async observeGoalPage(tabId: string, action: GoalBrowserAction) {
+    return observeGoalPage(await this.#page(tabId), action);
+  }
+
+  async reconcileGoalPage(tabId: string, action: GoalBrowserAction, claim: () => Promise<boolean>, authorize: (network?: boolean) => Promise<void>) {
+    return reconcileGoalPage(await this.#page(tabId), action, claim, authorize);
   }
 
   async getTab(tabId: string): Promise<BrowserTab> { const page = await this.#page(tabId); return { ...tab(page, tabId), title: await page.title() }; }
