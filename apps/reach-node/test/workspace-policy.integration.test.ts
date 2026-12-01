@@ -9,7 +9,7 @@ import { createServices } from "../src/mcp-server.js";
 
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
-interface Job { output: string; id: string; runId: string; status: string; recovery: string; artifacts: Array<{ id: string; name: string }> }
+interface Job { output: string; id: string; runId: string; status: string; recovery: string; artifactDiscovery?: { state: string }; artifacts: Array<{ id: string; name: string }> }
 async function fixture(allowExecution: boolean, accessMode: "restricted" | "full" = "restricted") {
   const root = await mkdtemp(path.join(os.tmpdir(), "reach-policy-http-")); roots.push(root);
   const workspace = path.join(root, "workspace"), outside = path.join(root, "outside");
@@ -222,8 +222,9 @@ describe("workspace policy over real HTTP", () => {
       const created = await f.api("/api/reach/jobs", { command: "printf artifact > output.txt" });
       expect(created.status).toBe(201);
       const source = (await created.json() as { job: Job }).job;
-      const terminal = await f.wait(source.id, "succeeded");
-      const artifactId = terminal.artifacts.find(a => a.name === "output.txt")!.id;
+      await f.wait(source.id, "succeeded");
+      const discovered = await f.wait(source.id, "succeeded", job => job.artifactDiscovery?.state === "available");
+      const artifactId = discovered.artifacts.find(a => a.name === "output.txt")!.id;
       const nodeId = ((await (await f.api("/api/reach/node")).json()) as { node: { id: string } }).node.id;
       const session = await f.api("/api/reach/preview-session", {});
       const cookie = session.headers.get("set-cookie")!.split(";")[0]!;
@@ -291,7 +292,8 @@ describe("workspace policy over real HTTP", () => {
     let live: Job | undefined;
     try {
       const finished = (await (await f.api("/api/reach/jobs", { command: "printf once >> launches.txt" })).json() as { job: Job }).job;
-      const finishedJob = await f.wait(finished.id, "succeeded");
+      await f.wait(finished.id, "succeeded");
+      const finishedJob = await f.wait(finished.id, "succeeded", job => job.artifactDiscovery?.state === "available");
       const created = await f.api("/api/reach/jobs", { command: "printf live >> launches.txt; printf ready; sleep 20" });
       live = (await created.json() as { job: Job }).job;
       await f.wait(live.id, "running", job => job.output.includes("ready"));

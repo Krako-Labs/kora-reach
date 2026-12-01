@@ -2,7 +2,7 @@ import { diagnoseRun } from "./reach-diagnostics.js";
 import { realpathSync } from "node:fs";
 import { within, PolicyDenied, admitHostExecution, canReadExecutionDetails, type ExecutionScope } from "./workspace-policy.js";
 import { createHash, randomUUID, randomBytes } from "node:crypto";
-import { mkdir, open, readFile, readdir, stat, writeFile, chmod, realpath } from "node:fs/promises";
+import { mkdir, open, readFile, stat, writeFile, chmod, realpath } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -13,15 +13,10 @@ import { acquireStateWriter, atomicJson, readResult, runnerRequest, inspectRunne
 import type { AppConfig } from "./config.js";
 import type { FileService } from "./file-service.js";
 import type { ProcessManager } from "./process-manager.js";
+import { closeArtifactSnapshotProbes, inspectIsolatedArtifactSnapshot,
+  type ArtifactSnapshotResult } from "./task-access-isolation.js";
 
 const OUTPUT_LIMIT_BYTES = 1024 * 1024;
-const MAX_SCAN_ENTRIES = 5_000;
-const ARTIFACT_EXTENSIONS = new Set([
-  ".avif", ".csv", ".gif", ".html", ".jpeg", ".jpg", ".json", ".md",
-  ".mov", ".mp3", ".mp4", ".pdf", ".png", ".svg", ".txt", ".wav", ".webm", ".webp",
-]);
-const IGNORED_DIRECTORIES = new Set([".git", ".kora-reach", "node_modules", ".next", "dist", "build"]);
-
 export type ReachJobStatus = "running" | "succeeded" | "failed" | "stopped" | "interrupted";
 
 export type ReachArtifactKind = "image" | "video" | "audio" | "document" | "web" | "data" | "text";
@@ -43,6 +38,12 @@ export interface ReachArtifactFile extends ReachArtifact {
   absolutePath: string;
 }
 
+export interface ReachArtifactDiscovery {
+  state: "pending" | "available" | "unavailable";
+  reason?: string;
+  observedAt?: string;
+}
+
 export interface ReachJob {
   id: string;
   sessionId?: string;
@@ -54,6 +55,7 @@ export interface ReachJob {
   exitCode?: number | null;
   error?: string;
   artifacts: ReachArtifact[];
+  artifactDiscovery?: ReachArtifactDiscovery;
   contentAccess?: "withheld";
   retryOf?: string;
   runId?: string;
@@ -65,6 +67,7 @@ interface StoredReachJob extends Omit<ReachJob, "artifacts"> {
   artifacts: ReachArtifactFile[];
   controlKey?: string;
   baseline?: Array<[string, FileSnapshot]>;
+  baselineComplete?: boolean;
 }
 
 interface PersistedState {
@@ -75,6 +78,15 @@ interface PersistedState {
 interface FileSnapshot {
   modifiedMs: number;
   size: number;
+}
+
+interface PreparedStart {
+  command: string;
+  workdir?: string;
+  cwd: string;
+  policy: string;
+  snapshot: ArtifactSnapshotResult;
+  scope?: ExecutionScope;
 }
 
 function mediaTypeFor(filePath: string): string {
@@ -125,47 +137,15 @@ function artifactRevision(snapshot: FileSnapshot): string {
     .slice(0, 24);
 }
 
-async function scanFiles(root: string, ignoredRoot?: string, policy?: import("./workspace-policy.js").WorkspacePolicy): Promise<Map<string, FileSnapshot>> {
-  const found = new Map<string, FileSnapshot>();
-  const queue = [root];
-  let scannedEntries = 0;
-  while (queue.length > 0 && scannedEntries < MAX_SCAN_ENTRIES) {
-    const directory = queue.shift()!;
-    let entries;
-    try {
-      policy?.path(directory);
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      scannedEntries += 1;
-      if (scannedEntries > MAX_SCAN_ENTRIES) break;
-      const absolutePath = path.join(directory, entry.name);
-      try { policy?.path(absolutePath); } catch { continue; }
-      if (ignoredRoot && (absolutePath === ignoredRoot || absolutePath.startsWith(`${ignoredRoot}${path.sep}`))) continue;
-      if (entry.isDirectory()) {
-        if (!IGNORED_DIRECTORIES.has(entry.name)) queue.push(absolutePath);
-        continue;
-      }
-      if (!entry.isFile() || !ARTIFACT_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
-      try {
-        const info = await stat(absolutePath);
-        found.set(absolutePath, { modifiedMs: info.mtimeMs, size: info.size });
-      } catch {
-        // A concurrently written or removed file is ignored until the next scan.
-      }
-    }
-  }
-  return found;
-}
-
 export class ReachJobManager {
   readonly audit: import("./reach-audit.js").ReachAudit;
   readonly #jobs = new Map<string, StoredReachJob>();
   readonly #baselines = new Map<string, Map<string, FileSnapshot>>();
   readonly #lastArtifactScan = new Map<string, number>();
   readonly #fileService: FileService;
+  readonly #config: AppConfig;
+  readonly #artifactOwner = {};
+  readonly #artifactScans = new Map<string, Promise<void>>();
   readonly #stateDirectory: string;
   readonly #stateFile: string;
   readonly #logsDirectory: string;
@@ -179,6 +159,7 @@ export class ReachJobManager {
 
   private constructor(config: AppConfig, _processManager: ProcessManager, fileService: FileService) {
     this.#fileService = fileService;
+    this.#config = config;
     this.audit = fileService.audit;
     this.#stateDirectory = config.reachStateDirectory;
     this.#stateFile = path.join(this.#stateDirectory, "jobs.json");
@@ -195,7 +176,8 @@ export class ReachJobManager {
       await chmod(manager.#stateDirectory, 0o700);
       await mkdir(manager.#logsDirectory, { recursive: true, mode: 0o700 });
       await manager.#restore();
-      await manager.#reconcileAll();
+      // Startup reconciliation and asynchronous discovery share one state writer queue.
+      await manager.#exclusive(() => manager.#reconcileAll());
       manager.#timer = setInterval(() => {
         if (manager.#busy || manager.#closed) return;
         manager.#busy = true;
@@ -213,7 +195,9 @@ export class ReachJobManager {
   async close(): Promise<void> {
     this.#closed = true;
     clearInterval(this.#timer);
+    await closeArtifactSnapshotProbes(this.#fileService, this.#artifactOwner);
     await this.#operations;
+    await Promise.all(this.#artifactScans.values());
     const writer = this.#writer;
     this.#writer = undefined;
     if (writer) await new Promise<void>((resolve, reject) => writer.close(error => error ? reject(error) : resolve()));
@@ -221,7 +205,10 @@ export class ReachJobManager {
 
   #exclusive<T>(operation: () => Promise<T>): Promise<T> {
     if (this.#closed) return Promise.reject(new Error("Reach job manager is closed"));
-    const task = this.#operations.then(operation);
+    const task = this.#operations.then(() => {
+      if (this.#closed) throw new Error("Reach job manager is closed");
+      return operation();
+    });
     this.#operations = task.catch(() => undefined);
     return task;
   }
@@ -286,29 +273,67 @@ export class ReachJobManager {
   }
 
   start(command: string, workdir?: string, retryOf?: string, scope?: ExecutionScope): Promise<ReachJob> {
-    return this.audit.run("console", "job_start", () => this.#exclusive(() => this.#start(command, workdir, retryOf, scope)));
+    return this.audit.run("console", "job_start", async () => {
+      // Baseline discovery has no command effects and never owns the job queue.
+      const prepared = await this.#prepareStart(command, workdir, scope);
+      return this.#exclusive(() => this.#start(prepared, retryOf));
+    });
   }
 
-  async #start(command: string, workdir?: string, retryOf?: string, scope?: ExecutionScope): Promise<ReachJob> {
+  #validateCommand(command: string, scope?: ExecutionScope): string {
+    if (this.#closed) throw new Error("Reach job manager is closed");
     admitHostExecution(this.#fileService.policy, scope);
-    const normalizedCommand = command.trim();
-    if (!normalizedCommand || normalizedCommand.length > 32_768) {
-      throw new Error("Command must contain between 1 and 32768 characters");
-    }
+    const normalized = command.trim();
+    if (!normalized || normalized.length > 32_768) throw new Error("Command must contain between 1 and 32768 characters");
+    return normalized;
+  }
+
+  #checkCapacity(): void {
     if ([...this.#jobs.values()].filter(job => job.status === "running" || job.recovery === "unverified").length >= this.#maxProcesses) {
       throw new Error("Maximum active or unverified Reach job count reached");
     }
+  }
+
+  async #workingDirectory(workdir?: string): Promise<string> {
     const cwd = await realpath(this.#fileService.resolve(".", workdir));
     if (cwd === this.#stateDirectory || cwd.startsWith(this.#stateDirectory + path.sep)) {
       throw new Error("Reach state directory cannot be a job workspace");
     }
     if (!(await stat(cwd)).isDirectory()) throw new Error("Working directory must be a directory");
+    return cwd;
+  }
+
+  #policySeed(): string {
+    return JSON.stringify(this.#fileService.policy?.readOnlyProbeSeed() ?? null);
+  }
+
+  async #prepareStart(command: string, workdir?: string, scope?: ExecutionScope): Promise<PreparedStart> {
+    const normalized = this.#validateCommand(command, scope);
+    this.#checkCapacity();
+    const cwd = await this.#workingDirectory(workdir);
+    const policy = this.#policySeed();
+    if (this.#closed) throw new Error("Reach job manager is closed");
+    const snapshot = await inspectIsolatedArtifactSnapshot(this.#config, this.#fileService,
+      { operation: "artifact_scan", path: cwd, ignoredRoot: this.#stateDirectory }, this.#artifactOwner);
+    if (this.#closed) throw new Error("Reach job manager is closed");
+    return { command: normalized, workdir, cwd, policy, snapshot, scope };
+  }
+
+  async #start(prepared: PreparedStart, retryOf?: string): Promise<ReachJob> {
+    const normalizedCommand = this.#validateCommand(prepared.command, prepared.scope);
+    const cwd = await this.#workingDirectory(prepared.workdir);
+    if (cwd !== prepared.cwd || this.#policySeed() !== prepared.policy) throw new PolicyDenied("POLICY_CHANGED");
+    this.#checkCapacity();
     const id = randomUUID();
-    const baseline = await scanFiles(cwd, this.#stateDirectory, this.#fileService.policy);
+    const baseline = new Map(prepared.snapshot.entries.map(entry =>
+      [path.join(cwd, entry.relativePath), { modifiedMs: entry.modifiedMs, size: entry.size }] as const));
     const job: StoredReachJob = {
       id, runId: randomUUID(), controlKey: randomBytes(32).toString("hex"),
       command: normalizedCommand, cwd, status: "running", recovery: "attached",
       startedAt: new Date().toISOString(), artifacts: [], baseline: [...baseline],
+      baselineComplete: prepared.snapshot.complete,
+      artifactDiscovery: prepared.snapshot.complete ? { state: "pending" }
+        : { state: "unavailable", reason: "baseline_incomplete", observedAt: new Date().toISOString() },
       ...(retryOf ? { retryOf } : {}),
     };
     const directory = this.#runDirectory(job);
@@ -321,8 +346,12 @@ export class ReachJobManager {
     this.#jobs.set(id, job);
     this.#baselines.set(id, baseline);
     if (retryOf) this.#require(retryOf).retryJobId = id;
-    // Durable intent precedes the first possible command execution.
+    // Durable intent precedes the only command launch. Recheck authority after
+    // preparation and again after writing intent; an unlaunched intent is never replayed.
     await this.#persist();
+    this.#validateCommand(normalizedCommand, prepared.scope);
+    this.#fileService.policy?.path(cwd);
+    if (this.#policySeed() !== prepared.policy) throw new PolicyDenied("POLICY_CHANGED");
     const runner = spawn(process.execPath, [fileURLToPath(new URL("./reach-runner.mjs", import.meta.url)), directory], {
       detached: true, stdio: "ignore", windowsHide: true,
     });
@@ -341,15 +370,34 @@ export class ReachJobManager {
   }
 
   retry(id: string): Promise<ReachJob> {
-    return this.audit.run("console", "job_retry", () => this.#exclusive(async () => {
-      const source = this.#require(id);
-      await this.#reconcile(source);
-      if (source.retryJobId) return this.#publicJob(this.#require(source.retryJobId));
-      if (source.status === "running" || source.recovery === "unverified" || source.status === "interrupted") {
-        throw new Error("Retry requires a verified terminal outcome");
-      }
-      return this.#start(source.command, source.cwd, source.id);
-    }));
+    return this.audit.run("console", "job_retry", async () => {
+      const initial = await this.#exclusive(async () => {
+        const source = this.#require(id);
+        await this.#reconcile(source);
+        if (source.retryJobId) return { existing: this.#publicJob(this.#require(source.retryJobId)) };
+        this.#requireRetryable(source);
+        return { command: source.command, cwd: source.cwd, runId: source.runId };
+      });
+      if (initial.existing) return initial.existing;
+      const prepared = await this.#prepareStart(initial.command!, initial.cwd);
+      return this.#exclusive(async () => {
+        const source = this.#require(id);
+        await this.#reconcile(source);
+        // Concurrent preparations coalesce at the same durable retry successor.
+        if (source.retryJobId) return this.#publicJob(this.#require(source.retryJobId));
+        this.#requireRetryable(source);
+        if (source.runId !== initial.runId || source.command !== prepared.command || source.cwd !== prepared.cwd) {
+          throw new Error("Retry source changed during preparation");
+        }
+        return this.#start(prepared, source.id);
+      });
+    });
+  }
+
+  #requireRetryable(source: StoredReachJob): void {
+    if (source.status === "running" || source.recovery === "unverified" || source.status === "interrupted") {
+      throw new Error("Retry requires a verified terminal outcome");
+    }
   }
 
   stop(id: string): Promise<ReachJob> {
@@ -400,6 +448,7 @@ export class ReachJobManager {
   async #reconcileAll(): Promise<void> {
     for (const job of this.#jobs.values()) {
       if (job.status === "running" || job.recovery === "unverified") await this.#reconcile(job);
+      else if (job.artifactDiscovery?.state === "pending") this.#scheduleArtifactScan(job);
     }
   }
 
@@ -430,11 +479,7 @@ export class ReachJobManager {
       delete job.exitCode;
       job.error = "Runner outcome is unverified; automatic retry and signalling are disabled";
     }
-    if (job.recovery !== "unverified" &&
-        (terminal || Date.now() - (this.#lastArtifactScan.get(job.id) ?? 0) >= 1000)) {
-      this.#lastArtifactScan.set(job.id, Date.now());
-      job.artifacts = await this.#collectArtifacts(job);
-    }
+    if (terminal && job.baselineComplete === true) job.artifactDiscovery = { state: "pending" };
     if (JSON.stringify(job) !== previous) {
       const old = JSON.parse(previous) as StoredReachJob;
       if (job.status !== old.status || job.recovery !== old.recovery) {
@@ -442,15 +487,65 @@ export class ReachJobManager {
       }
       await this.#persist();
     }
-    if (terminal) {
-      this.#baselines.delete(job.id);
-      this.#lastArtifactScan.delete(job.id);
+    if (terminal && job.baselineComplete !== true) this.#baselines.delete(job.id);
+    // Publish runner outcome before optional target I/O. Neither discovery nor
+    // its cleanup can hold the serialized get/stop/start/recovery queue.
+    if (job.recovery !== "unverified" &&
+        (terminal || Date.now() - (this.#lastArtifactScan.get(job.id) ?? 0) >= 1000)) {
+      this.#scheduleArtifactScan(job);
     }
   }
 
-  async #collectArtifacts(job: StoredReachJob): Promise<ReachArtifactFile[]> {
-    const baseline = this.#baselines.get(job.id) ?? new Map<string, FileSnapshot>();
-    const current = await scanFiles(job.cwd, this.#stateDirectory, this.#fileService.policy);
+  #scheduleArtifactScan(job: StoredReachJob): void {
+    if (this.#closed || job.baselineComplete !== true || this.#artifactScans.has(job.id)) return;
+    this.#lastArtifactScan.set(job.id, Date.now());
+    const runId = job.runId;
+    const wasTerminal = job.recovery === "terminal";
+    const scan = (async () => {
+      let seed: string | undefined;
+      let snapshot: ArtifactSnapshotResult;
+      try {
+        seed = this.#policySeed();
+        snapshot = await inspectIsolatedArtifactSnapshot(this.#config, this.#fileService,
+          { operation: "artifact_scan", path: job.cwd, ignoredRoot: this.#stateDirectory }, this.#artifactOwner);
+      } catch {
+        snapshot = { complete: false, entries: [], reason: "snapshot_unavailable", childCleanupVerified: false };
+      }
+      if (this.#closed) return;
+      await this.#exclusive(async () => {
+        if (this.#jobs.get(job.id) !== job || job.runId !== runId || job.recovery === "unverified") return;
+        // A scan started while running cannot finish terminal discovery. The
+        // bounded final scan below must see files created just before exit.
+        if (!wasTerminal && job.recovery === "terminal") return;
+        try {
+          if (seed === undefined || this.#policySeed() !== seed) throw new PolicyDenied("POLICY_CHANGED");
+        } catch {
+          snapshot = { complete: false, entries: [], reason: "POLICY_CHANGED", childCleanupVerified: true };
+        }
+        if (snapshot.complete) job.artifacts = this.#collectArtifacts(job, snapshot);
+        job.artifactDiscovery = { state: snapshot.complete ? "available" : "unavailable",
+          reason: snapshot.complete ? undefined : snapshot.reason, observedAt: new Date().toISOString() };
+        await this.#persist();
+        if (wasTerminal) {
+          this.#baselines.delete(job.id);
+          this.#lastArtifactScan.delete(job.id);
+        }
+      });
+    })().catch(() => undefined).finally(() => {
+      if (this.#artifactScans.get(job.id) !== scan) return;
+      this.#artifactScans.delete(job.id);
+      if (!this.#closed && !wasTerminal && job.recovery === "terminal" && job.artifactDiscovery?.state === "pending") {
+        this.#scheduleArtifactScan(job);
+      }
+    });
+    this.#artifactScans.set(job.id, scan);
+  }
+
+  #collectArtifacts(job: StoredReachJob, snapshot: ArtifactSnapshotResult): ReachArtifactFile[] {
+    const baseline = this.#baselines.get(job.id);
+    if (job.baselineComplete !== true || !baseline) return job.artifacts;
+    const current = new Map(snapshot.entries.map(entry =>
+      [path.join(job.cwd, entry.relativePath), { modifiedMs: entry.modifiedMs, size: entry.size }] as const));
     const artifacts: ReachArtifactFile[] = [];
     for (const [absolutePath, snapshot] of current) {
       const before = baseline.get(absolutePath);
@@ -490,6 +585,9 @@ export class ReachJobManager {
       recovery: z.enum(["attached", "terminal", "unverified"]).optional(),
       retryOf: z.uuid().optional(), retryJobId: z.uuid().optional(),
       baseline: z.array(z.tuple([z.string(), z.object({ modifiedMs: z.number(), size: z.number().nonnegative() })])).optional(),
+      baselineComplete: z.boolean().optional(),
+      artifactDiscovery: z.object({ state: z.enum(["pending", "available", "unavailable"]),
+        reason: z.string().optional(), observedAt: z.string().optional() }).optional(),
     }).passthrough();
     const state = z.object({ version: z.union([z.literal(1), z.literal(2)]), jobs: z.array(jobSchema) }).parse(raw);
     for (const entry of state.jobs) {
@@ -502,7 +600,12 @@ export class ReachJobManager {
         revision: artifact.revision ?? artifactRevision({ modifiedMs: new Date(artifact.modifiedAt).getTime(), size: artifact.size }),
       }));
       if (job.status === "running") job.recovery = "unverified";
-      if (job.baseline) this.#baselines.set(job.id, new Map(job.baseline));
+      // Older snapshots never recorded whether the cap/errors truncated them.
+      // Retain prior artifacts, but do not mistake an unknown baseline for empty.
+      if (job.baselineComplete !== true) {
+        job.artifactDiscovery = { state: "unavailable", reason: "baseline_incomplete" };
+      } else if (!job.artifactDiscovery) job.artifactDiscovery = { state: "pending" };
+      if (job.baselineComplete && job.baseline) this.#baselines.set(job.id, new Map(job.baseline));
       this.#jobs.set(job.id, job);
     }
     for (const job of this.#jobs.values()) {
@@ -543,7 +646,7 @@ export class ReachJobManager {
         command: "", cwd: "", artifacts: [], contentAccess: "withheld",
       };
     }
-    const { controlKey: _controlKey, baseline: _baseline, cwd, ...publicFields } = job;
+    const { controlKey: _controlKey, baseline: _baseline, baselineComplete: _baselineComplete, cwd, ...publicFields } = job;
     return {
       ...publicFields,
       cwd: path.basename(cwd),

@@ -52,7 +52,8 @@ describe("ReachJobManager", () => {
 
       expect(completed.status).toBe("succeeded");
       expect(completed.output).toContain("reach-ready");
-      expect(completed.artifacts).toEqual([
+      await expect.poll(async () => (await jobs.get(job.id)).artifactDiscovery?.state).toBe("available");
+      expect((await jobs.get(job.id)).artifacts).toEqual([
         expect.objectContaining({ name: "result.md", relativePath: "result.md", mediaType: "text/markdown" }),
       ]);
       expect(await readFile(path.join(root, "result.md"), "utf8")).toBe("# Result\n");
