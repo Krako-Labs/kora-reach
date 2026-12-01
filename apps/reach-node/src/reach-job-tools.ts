@@ -21,7 +21,7 @@ export function registerReachJobTools(server: McpServer, jobs: ReachJobManager, 
 
   server.registerTool("reach_job_status", {
     title: "Inspect a durable local job",
-    description: "Read the exact existing job's latest reconciled state and output after reconnect or Node restart. Runner state is refreshed in the background. A command exit code does not prove a user's acceptance criteria; verify output separately. Does not retry.",
+    description: "Read the exact existing job's latest reconciled state and output after reconnect or Node restart. Runner state is refreshed in the background. artifactDiscovery is separate: pending means file discovery is in progress; unavailable means automatic file comparison could not complete. Either can coexist with a terminal job. A command exit code does not prove a user's acceptance criteria; verify output separately. Does not retry.",
     inputSchema: { jobId: z.uuid() },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async ({ jobId }) => successResult({ job: await jobs.get(jobId) }));
