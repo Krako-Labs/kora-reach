@@ -79,6 +79,19 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
       return { state: "unknown", reason: "browser_session_identity_not_verified" };
     };
 
+    // Use one validated policy observation for every summary field. An
+    // incomplete managed transition or unavailable audit is not a disabled
+    // execution setting, and restarting cannot repair either condition.
+    const policySnapshot = policy.diagnostics();
+    const restricted = policySnapshot.mode === "restricted";
+    const shellAllowed = policySnapshot.execution.allowed;
+    const blockedPolicy = policySnapshot.current ? null : {
+      reload_unmanaged_policy: { state: "blocked_pending_policy_reload", reason: "policy_reload_required" },
+      recover_pending_transition: { state: "blocked_pending_policy_recovery", reason: "policy_transition_incomplete" },
+      repair_managed_state: { state: "blocked_by_policy_integrity", reason: "policy_integrity_unverified" },
+      repair_audit_storage: { state: "blocked_by_audit_storage", reason: "audit_storage_unavailable" },
+    }[policySnapshot.recoveryAction ?? "repair_managed_state"];
+
     return successResult({
       contractVersion: "reach-preflight/1",
       observedAt,
@@ -113,24 +126,26 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
         buildIdentity,
         runtimeParity: "not_verified",
       },
-      ...(includeWorkspacePolicy ? { workspacePolicy: policy.diagnostics() } : {}),
+      ...(includeWorkspacePolicy ? { workspacePolicy: policySnapshot } : {}),
       effectiveAccess: {
-        mode: policy.mode,
-        policyCurrent: policy.policyCurrent,
-        fileAccess: !policy.policyCurrent ? "blocked_pending_policy_reload" :
-          policy.restricted ? "restricted_to_approved_roots" : "unrestricted_by_reach_policy",
-        shellExecution: policy.allowExecution ? "allowed_by_reach_policy" : "disabled_by_reach_policy",
+        mode: policySnapshot.mode,
+        policyCurrent: policySnapshot.current,
+        fileAccess: blockedPolicy?.state ??
+          (restricted ? "restricted_to_approved_roots" : "unrestricted_by_reach_policy"),
+        shellExecution: blockedPolicy?.state ?? (shellAllowed ? "allowed_by_reach_policy" : "disabled_by_reach_policy"),
         shellSandboxed: false,
-        hostExecutionAuthority: !policy.allowExecution ? "disabled" : policy.mode === "legacy-unrestricted"
+        hostExecutionAuthority: blockedPolicy ? "not_admitted" : !shellAllowed ? "disabled" : policySnapshot.mode === "legacy-unrestricted"
           ? "legacy_host_account" : "operator_enabled_host_account",
-        elevatedExecutionRisk: policy.restricted && policy.allowExecution,
+        elevatedExecutionRisk: restricted && shellAllowed,
+        recoveryAction: policySnapshot.recoveryAction,
+        reloadRequired: policySnapshot.reloadRequired,
       },
       capabilities: {
-        filesystem: {
+        filesystem: blockedPolicy ? { state: "blocked", reason: blockedPolicy.reason } : {
           state: "unknown",
-          reason: policy.restricted ? "approved_roots_target_check_required" : "target_path_not_checked",
+          reason: restricted ? "approved_roots_target_check_required" : "target_path_not_checked",
         },
-        shell: policy.allowExecution
+        shell: blockedPolicy ? { state: "blocked", reason: blockedPolicy.reason } : shellAllowed
           ? { state: "unknown", reason: "execution_permitted_but_unsandboxed" }
           : { state: "blocked", reason: "execution_disabled_by_policy" },
         managedBrowser: browserCapability(Boolean(services.browser), managed),

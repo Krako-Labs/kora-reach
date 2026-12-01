@@ -267,7 +267,10 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
       if (await this.#recoverManaged(true)) return this.status();
       const executable = await chromeExecutable();
       const port = await loopbackPort();
-      child = spawn(executable, chromeArguments(profile.profile, port), { stdio: "ignore", detached: false });
+      // launchd reaps the retiring service process group. Keep only our owned
+      // Chrome in a separate group, and let Node exit after CDP disconnects.
+      child = spawn(executable, chromeArguments(profile.profile, port), { stdio: "ignore", detached: true });
+      child.unref();
       this.#child = child;
       this.#port = port;
       const ownedChild = child;

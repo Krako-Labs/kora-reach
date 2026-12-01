@@ -7,6 +7,14 @@ import { fileURLToPath } from "node:url";
 
 const actions = new Set(["status", "history", "grant", "revoke", "rebind", "recover"]);
 
+function safeErrorMessage(error) {
+  // JSON/Zod diagnostics can quote bytes or property names from a private file.
+  if (error instanceof SyntaxError || error?.name === "ZodError") {
+    return "The selected owner policy or saved history has invalid JSON or an unsupported schema. Check the selected policy path; file contents are withheld.";
+  }
+  return error instanceof Error ? error.message : "Owner policy operation failed.";
+}
+
 export async function workspacePolicyCli(args = process.argv.slice(2)) {
   const action = args[0] ?? "status";
   if (args.includes("--help")) return {
@@ -53,7 +61,7 @@ export async function workspacePolicyCli(args = process.argv.slice(2)) {
       approvePath: approvedPath, expectedRevision, dryRun: flags.has("--dry-run"),
       limit: options.has("--limit") ? Number(options.get("--limit")) : undefined });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Owner policy operation failed.";
+    const message = safeErrorMessage(error);
     const failure = new Error(message);
     if (error && typeof error.code === "string") failure.code = error.code;
     failure.reconciliation = {
@@ -83,7 +91,7 @@ if (runsAsMain()) {
       action: actions.has(process.argv[2]) ? process.argv[2] : null,
       diagnosticId: randomUUID(), observedAt: new Date().toISOString(), outcomeUnverified: true,
       partialOutcomePossible: Boolean(error?.reconciliation?.operationMayHaveCommitted),
-      error: error instanceof Error ? error.message : "Owner policy operation failed.",
+      error: safeErrorMessage(error),
       ...(error?.reconciliation ? { reconciliation: error.reconciliation } : {}) }));
     process.exitCode = 1;
   });

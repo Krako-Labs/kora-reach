@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile, readFile, readdir } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile, readFile, readdir, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -8,6 +8,8 @@ import { loadConfig } from "../src/config.js";
 import { startHttpServer } from "../src/http-server.js";
 import { createServices } from "../src/mcp-server.js";
 import { ReachStateWriterReservationError } from "../src/reach-durability.js";
+import { manageWorkspacePolicy } from "../src/workspace-policy-management.js";
+import { policyHistoryDirectory, policyRevision, readManagedPolicyHead, readPolicyRecord } from "../src/workspace-policy-storage.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -388,7 +390,8 @@ describe("operation-specific access and shell admission", () => {
     const original = await readFile(configPath);
     await writeFile(configPath, JSON.stringify({ version: 2, mode: "restricted", roots: [f.workspace], allowExecution: false }));
     const report = await f.call({ taskAccess: { operation: "list_directory", path: "." } });
-    expect(report.effectiveAccess).toMatchObject({ policyCurrent: false, shellExecution: "disabled_by_reach_policy" });
+    expect(report.effectiveAccess).toMatchObject({ policyCurrent: false, fileAccess: "blocked_pending_policy_reload",
+      shellExecution: "blocked_pending_policy_reload", recoveryAction: "reload_unmanaged_policy", reloadRequired: true });
     expect(report.taskAccess).toMatchObject({ policy: "denied", reason: "POLICY_CHANGED" });
     expect((await f.client.listTools()).tools.map(tool => tool.name)).not.toContain("exec_command");
     const denied = await f.client.callTool({ name: "exec_command", arguments: { cmd: "printf never-dispatched" } });
@@ -407,6 +410,74 @@ describe("operation-specific access and shell admission", () => {
 });
 
 describe("explicit workspace policy diagnostics", () => {
+  it.each([
+    { fault: "pending", recoveryAction: "recover_pending_transition", blocked: "blocked_pending_policy_recovery", reason: "policy_transition_incomplete" },
+    { fault: "corrupt", recoveryAction: "repair_managed_state", blocked: "blocked_by_policy_integrity", reason: "policy_integrity_unverified" },
+  ])("reports the precise managed $fault state over HTTP without advising reload or exposing paths", async scenario => {
+    const f = await fixture("restricted", true), project = path.join(f.root, "new-project"), file = f.config.reachPolicyFile!;
+    await mkdir(project);
+    await manageWorkspacePolicy({ action: "grant", policyFile: file, approvePath: project,
+      expectedRevision: policyRevision(await readFile(file, "utf8")) });
+    const head = readManagedPolicyHead(file)!;
+    const record = readPolicyRecord(file, head.currentRevision, head.currentRecordDigest);
+    const recordFile = path.join(policyHistoryDirectory(file), head.currentRevision + ".json");
+    const originalRecord = await readFile(recordFile, "utf8");
+    if (scenario.fault === "pending") {
+      await writeFile(path.join(policyHistoryDirectory(file), "managed.json"), JSON.stringify({
+        version: 1, currentRevision: record.previousRevision, currentRecordDigest: record.previousRecordDigest,
+        pendingRevision: record.revision, pendingRecordDigest: head.currentRecordDigest,
+      }));
+    } else {
+      await writeFile(recordFile, JSON.stringify({ ...record, actorUid: record.actorUid + 1 }));
+    }
+    const report = await f.call({ taskAccess: { operation: "shell_workdir", path: project } });
+    expect(report.effectiveAccess).toMatchObject({ policyCurrent: false, fileAccess: scenario.blocked,
+      shellExecution: scenario.blocked, recoveryAction: scenario.recoveryAction, reloadRequired: false,
+      hostExecutionAuthority: "not_admitted" });
+    expect(report.capabilities).toMatchObject({
+      filesystem: { state: "blocked", reason: scenario.reason }, shell: { state: "blocked", reason: scenario.reason },
+    });
+    expect(report.taskAccess).toMatchObject({ policy: "denied", reason: "POLICY_CHANGED" });
+    expect(report).not.toHaveProperty("workspacePolicy");
+    expect(JSON.stringify(report)).not.toContain(f.root);
+    const detail = await f.call({ includeWorkspacePolicy: true });
+    expect(detail.workspacePolicy).toMatchObject({ current: false, recoveryAction: scenario.recoveryAction, reloadRequired: false });
+
+    if (scenario.fault === "pending") {
+      await manageWorkspacePolicy({ action: "recover", policyFile: file, approvePath: project,
+        expectedRevision: policyRevision(await readFile(file, "utf8")) });
+    } else await writeFile(recordFile, originalRecord);
+    const repaired = await f.call({ taskAccess: { operation: "list_directory", path: project } });
+    expect(repaired.effectiveAccess).toMatchObject({ policyCurrent: true, shellExecution: "allowed_by_reach_policy", recoveryAction: null });
+    expect(repaired.taskAccess).toMatchObject({ policy: "admitted", operationVerified: true });
+  }, 15_000);
+
+  it("reports an actual audit-storage failure over HTTP and resumes after that storage is repaired", async () => {
+    const f = await fixture("restricted", true), project = path.join(f.root, "new-project"), file = f.config.reachPolicyFile!;
+    await mkdir(project);
+    const audit = path.join(f.config.reachStateDirectory, "audit.jsonl"), backup = audit + ".fixture-backup";
+    await rename(audit, backup); await mkdir(audit);
+    try {
+      await manageWorkspacePolicy({ action: "grant", policyFile: file, approvePath: project,
+        expectedRevision: policyRevision(await readFile(file, "utf8")) });
+      const report = await f.call({ taskAccess: { operation: "shell_workdir", path: project } });
+      expect(report.effectiveAccess).toMatchObject({ policyCurrent: false, fileAccess: "blocked_by_audit_storage",
+        shellExecution: "blocked_by_audit_storage", recoveryAction: "repair_audit_storage", reloadRequired: false,
+        hostExecutionAuthority: "not_admitted" });
+      expect(report.capabilities).toMatchObject({
+        filesystem: { state: "blocked", reason: "audit_storage_unavailable" },
+        shell: { state: "blocked", reason: "audit_storage_unavailable" },
+      });
+      expect(report.taskAccess).toMatchObject({ policy: "denied", reason: "AUDIT_UNAVAILABLE", layer: "audit_storage" });
+      expect(report).not.toHaveProperty("workspacePolicy");
+      expect(JSON.stringify(report)).not.toContain(f.root);
+    } finally { await rm(audit, { recursive: true }); await rename(backup, audit); }
+    const repaired = await f.call({ taskAccess: { operation: "list_directory", path: project } });
+    expect(repaired.effectiveAccess).toMatchObject({ policyCurrent: true, shellExecution: "allowed_by_reach_policy", recoveryAction: null });
+    expect(repaired.taskAccess).toMatchObject({ policy: "admitted", operationVerified: true });
+  }, 15_000);
+
+
   it("exposes approved paths only through authenticated explicit diagnostics", async () => {
     const f = await fixture("restricted", true);
     expect(await f.call()).not.toHaveProperty("workspacePolicy");

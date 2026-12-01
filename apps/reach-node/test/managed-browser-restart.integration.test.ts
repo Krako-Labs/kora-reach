@@ -10,6 +10,7 @@ import { PlaywrightBrowserAdapter } from "../src/adapters/playwright-browser.js"
 
 const source = fileURLToPath(new URL("../src/adapters/playwright-browser.ts", import.meta.url));
 const owned: Array<{ directory: string; chromePid?: number; processes: ChildProcess[]; server: http.Server }> = [];
+const launchAgents = new Set<string>();
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 async function fixture() {
@@ -94,6 +95,8 @@ function exited(child: ChildProcess): Promise<number | null> {
 }
 
 afterEach(async () => {
+  for (const target of launchAgents) spawnSync("/bin/launchctl", ["bootout", target], { timeout: 10_000 });
+  launchAgents.clear();
   for (const entry of owned.splice(0)) {
     for (const child of entry.processes) if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
     if (entry.chromePid && alive(entry.chromePid)) {
@@ -128,6 +131,106 @@ describe.skipIf(process.platform !== "darwin")("managed browser process recovery
     expect(test.counts).toEqual({ reads: readsBeforeResume, writes: 0 });
     await expect(readFile(path.join(test.profile, ".kora-managed-endpoint.json"))).rejects.toMatchObject({code:"ENOENT"});
   }, 45_000);
+
+  it("preserves the same owned Chrome through actual launchd bootout", async () => {
+    const test = await fixture();
+    const uid = process.getuid!();
+    const label = "xyz.krako.reach-browser-test." + path.basename(test.directory);
+    const target = "gui/" + uid + "/" + label;
+    const worker = path.join(test.directory, "launchd-worker.mjs");
+    const readyFile = path.join(test.directory, "ready.json");
+    const closedFile = path.join(test.directory, "closed.json");
+    const plist = path.join(test.directory, label + ".plist");
+    const qa = process.env.KORA_BROWSER_RESTART_QA_DIR;
+    if (qa) await mkdir(qa, { recursive: true, mode: 0o700 });
+    const screenshot = path.join(qa ?? test.directory, "owner-before-bootout.png");
+    const address = test.server.address();
+    if (!address || typeof address === "string") throw Error("No fixture port");
+    const origin = "http://127.0.0.1:" + address.port;
+    await writeFile(worker, [
+      "import { PlaywrightBrowserAdapter } from " + JSON.stringify(source) + ";",
+      "import { writeFile } from 'node:fs/promises';",
+      "const [profile, origin, readyFile, closedFile, screenshot] = process.argv.slice(2);",
+      "const browser = new PlaywrightBrowserAdapter(profile);",
+      "const keepAlive = setInterval(() => {}, 1000);",
+      "process.once('SIGTERM', () => { void (async () => {",
+      "  clearInterval(keepAlive); await browser.close();",
+      "  await writeFile(closedFile, JSON.stringify({closed:true}), {mode:0o600});",
+      "  process.exitCode = 0;",
+      "})().catch(() => { process.exitCode = 1; }); });",
+      "await browser.start();",
+      "const tab = (await browser.listTabs())[0];",
+      "await browser.navigate(tab.id, origin + '/login');",
+      "const snapshot = await browser.snapshot(tab.id, 30);",
+      "await writeFile(screenshot, Buffer.from((await browser.screenshot(tab.id)).data, 'base64'), {mode:0o600});",
+      "await writeFile(readyFile, JSON.stringify({state:'ready', nodePid:process.pid, pid:browser.managedPid(), marker:snapshot.elements.some(item => item.name === 'Synthetic owner')}), {mode:0o600});",
+    ].join("\n"), { mode: 0o600 });
+    const descriptor = {
+      Label: label,
+      ProgramArguments: [process.execPath, "--import", "tsx", worker, test.profile, origin, readyFile, closedFile, screenshot],
+      WorkingDirectory: fileURLToPath(new URL("..", import.meta.url)),
+      RunAtLoad: true,
+      KeepAlive: false,
+      ExitTimeOut: 3,
+      StandardOutPath: path.join(test.directory, "launchd.stdout"),
+      StandardErrorPath: path.join(test.directory, "launchd.stderr"),
+    };
+    const converted = spawnSync("/usr/bin/plutil", ["-convert", "xml1", "-o", plist, "-"], {
+      input: JSON.stringify(descriptor), encoding: "utf8", timeout: 5000,
+    });
+    expect(converted.status, converted.stderr).toBe(0);
+    await chmod(plist, 0o600);
+    launchAgents.add(target);
+    const started = spawnSync("/bin/launchctl", ["bootstrap", "gui/" + uid, plist], { encoding: "utf8", timeout: 10_000 });
+    expect(started.status, started.stderr).toBe(0);
+    let ready: { state: string; nodePid: number; pid: number; marker: boolean } | undefined;
+    for (let attempt = 0; attempt < 150 && !ready; attempt++) {
+      try { ready = JSON.parse(await readFile(readyFile, "utf8")); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }
+    expect(ready, await readFile(path.join(test.directory, "launchd.stderr"), "utf8").catch(() => "")).toBeDefined();
+    test.trackChrome(ready!.pid);
+    expect(ready!.marker).toBe(true);
+    const group = (pid: number) => Number(spawnSync("/bin/ps", ["-p", String(pid), "-o", "pgid="], {
+      encoding: "utf8", timeout: 3000,
+    }).stdout.trim());
+    const nodeGroup = group(ready!.nodePid), chromeGroup = group(ready!.pid);
+    const readsBefore = test.counts.reads;
+    const stopped = spawnSync("/bin/launchctl", ["bootout", target], { encoding: "utf8", timeout: 10_000 });
+    expect(stopped.status, stopped.stderr).toBe(0);
+    launchAgents.delete(target);
+    for (let attempt = 0; attempt < 80 && alive(ready!.nodePid); attempt++) await new Promise(resolve => setTimeout(resolve, 100));
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const survived = alive(ready!.pid);
+    const evidence: Record<string, unknown> = {
+      nodeExited: !alive(ready!.nodePid), chromeSurvived: survived,
+      nodeGroup, chromeGroup, chromePid: ready!.pid,
+      gracefulClose: JSON.parse(await readFile(closedFile, "utf8")).closed === true,
+      newHttpReads: test.counts.reads - readsBefore, writes: test.counts.writes,
+    };
+    if (survived) {
+      const second = test.launch("observe");
+      evidence.freshNode = await message(second);
+      expect(await exited(second)).toBe(0);
+      evidence.explicitStopSucceeded = !alive(ready!.pid);
+      evidence.newHttpReads = test.counts.reads - readsBefore;
+    }
+    console.info("MANAGED_LAUNCHD_QA " + JSON.stringify(evidence));
+    if (qa) await writeFile(path.join(qa, "result.json"), JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
+    expect(evidence.nodeExited).toBe(true);
+    expect(evidence.chromeSurvived).toBe(true);
+    expect(chromeGroup).toBe(ready!.pid);
+    expect(chromeGroup).not.toBe(nodeGroup);
+    expect(evidence.freshNode).toEqual({ state: "observed", marker: true, pid: ready!.pid });
+    expect(evidence.explicitStopSucceeded).toBe(true);
+    expect(evidence.gracefulClose).toBe(true);
+    expect(test.counts).toEqual({ reads: readsBefore, writes: 0 });
+    await expect(readFile(path.join(test.profile, ".kora-managed-endpoint.json"))).rejects.toMatchObject({code:"ENOENT"});
+  }, 45_000);
+
   it.each([
     ["different process", (record: Record<string, unknown>) => { record.pid = process.pid; }],
     ["reused start time", (record: Record<string, unknown>) => { record.startedAt = "Mon Jan  1 00:00:00 2001"; }],

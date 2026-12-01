@@ -23,6 +23,19 @@ function cli(...args: string[]) {
 }
 
 describe("compiled owner policy CLI", () => {
+  it.each(["invalid_json", "invalid_schema"])("does not echo private policy contents for %s", async kind => {
+    const f = await setup(), secret = "SYNTHETIC-PRIVATE-CONTENT-MUST-STAY-LOCAL";
+    await writeFile(f.file, kind === "invalid_json" ? secret : JSON.stringify({
+      version: 2, mode: "restricted", roots: [f.first], allowExecution: true, [secret]: secret,
+    }));
+    const result = cli("status", "--policy-file", f.file);
+    expect(result.code).toBe(1);
+    expect(JSON.stringify(result.data)).not.toContain("SYNTHETIC-");
+    expect(result.data).toMatchObject({ phase: "owner_policy_management", action: "status", outcomeUnverified: true });
+    expect(result.data.error).toMatch(/policy|history/);
+    expect(result.data.error).not.toContain("Unexpected token");
+  });
+
   it("runs through a filesystem alias instead of exiting successfully without a result", async () => {
     const f = await setup(), alias = path.join(f.root, "owner-policy.mjs");
     await symlink(script, alias);
