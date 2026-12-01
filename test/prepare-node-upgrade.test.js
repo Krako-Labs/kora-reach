@@ -403,3 +403,166 @@ test('recovery refuses altered backup and leaves state unchanged', async () => {
   await assert.rejects(recoverFixtureSwitch({fixtureRoot:f.home,stateDir:f.state}),/journal invalid/);
   assert.deepEqual(await readFile(path.join(f.state,'settings.json')),current);
 });
+
+
+const managementSupport=["scripts/workspace-policy.mjs","docs/WORKSPACE_AUTHORIZATION.md"];
+async function managementFixture() {
+  const f=await fixture();
+  const repository=path.dirname(path.dirname(runner));
+  for(const name of managementSupport) {
+    await mkdir(path.dirname(path.join(f.candidate,name)),{recursive:true});
+    await writeFile(path.join(f.candidate,name),await readFile(path.join(repository,name)));
+  }
+  // Packaging contract: the real owner CLI must resolve the staged service module.
+  // Policy semantics are covered by the service's separate authorization suites.
+  await writeFile(path.join(f.nodeDir,"dist/src/workspace-policy-management.js"),
+    "export async function manageWorkspacePolicy(command) { return { status: 'stored', policyFile: command.policyFile, stagedModule: true }; }\n");
+  return f;
+}
+test("stages the exact owner CLI and guide, and the CLI resolves its staged service",async()=>{
+  const f=await managementFixture();
+  await writeFile(path.join(f.candidate,"scripts/not-part-of-node.mjs"),"unselected source\n");
+  const r=run(f,["--stage"]);assert.equal(r.status,0,r.stderr);
+  const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0");
+  for(const name of managementSupport) {
+    assert.deepEqual(await readFile(path.join(dest,name)),await readFile(path.join(f.candidate,name)));
+  }
+  await assert.rejects(readFile(path.join(dest,"scripts/not-part-of-node.mjs")),{code:"ENOENT"});
+  const cli=spawnSync(process.execPath,[path.join(dest,managementSupport[0]),"status","--state-dir",f.state],
+    {encoding:"utf8",timeout:10000});
+  assert.equal(cli.status,0,cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout),{status:"stored",policyFile:path.join(f.state,"policy.json"),stagedModule:true});
+  const again=run(f,["--stage"]);assert.equal(again.status,0,again.stderr);
+  assert.equal(JSON.parse(again.stdout).result,"already_staged");
+  await unchanged(f);
+});
+test("payload identity includes both fixed management support files",async()=>{
+  const f=await managementFixture();
+  const initial=run(f);assert.equal(initial.status,0,initial.stderr);
+  let digest=JSON.parse(initial.stdout).payloadDigest;
+  for(const name of managementSupport) {
+    const target=path.join(f.candidate,name);
+    await writeFile(target,(await readFile(target,"utf8"))+"\nsource revision\n");
+    const next=run(f);assert.equal(next.status,0,next.stderr);
+    const changed=JSON.parse(next.stdout).payloadDigest;
+    assert.notEqual(changed,digest);digest=changed;
+  }
+  await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});
+  await unchanged(f);
+});
+for(const name of managementSupport) {
+  test("rejects an incomplete management pair without "+name,async()=>{
+    const f=await managementFixture();await rm(path.join(f.candidate,name));
+    const r=run(f,["--stage"]);assert.notEqual(r.status,0);assert.match(r.stderr,/management support files must be present together/i);
+    await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
+  });
+  test("idempotent staging rejects modified "+name,async()=>{
+    const f=await managementFixture();const first=run(f,["--stage"]);assert.equal(first.status,0,first.stderr);
+    const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0");
+    const target=path.join(dest,name);
+    await writeFile(target,"modified staged management support\n");
+    const second=run(f,["--stage"]);assert.notEqual(second.status,0);assert.match(second.stderr,/differs/);
+    assert.equal(await readFile(target,"utf8"),"modified staged management support\n");
+    await unchanged(f);
+  });
+}
+for(const directory of ["scripts","docs"]) {
+  test("rejects a candidate management "+directory+" parent symlink",async()=>{
+    const f=await managementFixture(), target=path.join(f.candidate,directory), outside=path.join(f.home,"outside-"+directory);
+    await rename(target,outside);await symlink(outside,target);
+    const r=run(f,["--stage"]);assert.notEqual(r.status,0);assert.match(r.stderr,/ordinary directory/);
+    await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
+  });
+  test("idempotent staging rejects a management "+directory+" parent symlink",async()=>{
+    const f=await managementFixture();const first=run(f,["--stage"]);assert.equal(first.status,0,first.stderr);
+    const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0");
+    const target=path.join(dest,directory), outside=path.join(f.home,"stage-outside-"+directory);
+    await rename(target,outside);await symlink(outside,target);
+    const second=run(f,["--stage"]);assert.notEqual(second.status,0);assert.match(second.stderr,/ordinary directory/);
+    await unchanged(f);
+  });
+}
+
+
+// Value: protects=fixed child runtime travels intact through upgrade staging; fails_when=worker/protocol is omitted or staged code changes; why_new=legacy candidate fixtures contain server.js only; seam=none; no_claim=actual diagnostic worker semantics or production activation
+const taskAccessRuntime = {
+  version: 1,
+  supervisor: "apps/reach-node/dist/src/task-access-isolation.js",
+  worker: "apps/reach-node/dist/src/task-access-worker.js",
+  protocol: "apps/reach-node/dist/src/task-access-protocol.js",
+};
+async function taskAccessFixture() {
+  const f=await fixture();
+  const source={
+    supervisor: `import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { marker } from "./task-access-protocol.js";
+const child=spawnSync(process.execPath,[fileURLToPath(new URL("./task-access-worker.js",import.meta.url))],{encoding:"utf8",timeout:2000});
+if(child.status!==0) throw Error("Fixture child failed");
+console.log(JSON.stringify({marker,worker:JSON.parse(child.stdout)}));
+`,
+    worker: 'import { marker } from "./task-access-protocol.js";console.log(JSON.stringify({marker,child:true}));\n',
+    protocol: 'export const marker="isolated-package-fixture";\n',
+  };
+  for(const key of Object.keys(source)) await writeFile(path.join(f.candidate,taskAccessRuntime[key]),source[key]);
+  const buildPath=path.join(f.candidate,"BUILD.json");
+  const build=JSON.parse(await readFile(buildPath,"utf8"));
+  build.taskAccessRuntime=taskAccessRuntime;
+  await writeFile(buildPath,JSON.stringify(build));
+  return f;
+}
+
+test("stages and executes the fixed task access runtime and binds worker integrity on restage",async()=>{
+  const f=await taskAccessFixture();
+  const planned=run(f);assert.equal(planned.status,0,planned.stderr);
+  const initial=run(f,["--stage"]);assert.equal(initial.status,0,initial.stderr);
+  const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0");
+  for(const key of ["supervisor","worker","protocol"])
+    assert.deepEqual(await readFile(path.join(dest,taskAccessRuntime[key])),await readFile(path.join(f.candidate,taskAccessRuntime[key])));
+  const executed=spawnSync(process.execPath,[path.join(dest,taskAccessRuntime.supervisor)],{encoding:"utf8",timeout:5000});
+  assert.equal(executed.status,0,executed.stderr);
+  assert.deepEqual(JSON.parse(executed.stdout),{marker:"isolated-package-fixture",worker:{marker:"isolated-package-fixture",child:true}});
+  const again=run(f,["--stage"]);assert.equal(again.status,0,again.stderr);
+  assert.equal(JSON.parse(again.stdout).result,"already_staged");
+  const target=path.join(dest,taskAccessRuntime.worker);
+  const original=await readFile(target);
+  await writeFile(target,"modified staged worker\n");
+  const changed=run(f,["--stage"]);assert.notEqual(changed.status,0);assert.match(changed.stderr,/differs/);
+  assert.equal(await readFile(target,"utf8"),"modified staged worker\n");
+  await writeFile(target,original);
+  await rm(target);
+  const removed=run(f,["--stage"]);assert.notEqual(removed.status,0);assert.match(removed.stderr,/differs/);
+  await unchanged(f);
+});
+
+for(const key of ["supervisor","worker","protocol"]) {
+  test("rejects declared task access runtime missing "+key+" before staging",async()=>{
+    const f=await taskAccessFixture();await rm(path.join(f.candidate,taskAccessRuntime[key]));
+    const result=run(f,["--stage"]);assert.notEqual(result.status,0);assert.match(result.stderr,/task access runtime/i);
+    await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
+  });
+}
+
+test("rejects an entire missing declared task access runtime or a foreign entrypoint",async()=>{
+  const f=await taskAccessFixture();
+  for(const key of ["supervisor","worker","protocol"]) await rm(path.join(f.candidate,taskAccessRuntime[key]));
+  const missing=run(f,["--stage"]);assert.notEqual(missing.status,0);assert.match(missing.stderr,/task access runtime/i);
+  const buildPath=path.join(f.candidate,"BUILD.json");
+  const build=JSON.parse(await readFile(buildPath,"utf8"));
+  build.taskAccessRuntime.worker="../../not-an-entrypoint.js";
+  await writeFile(buildPath,JSON.stringify(build));
+  const foreign=run(f,["--stage"]);assert.notEqual(foreign.status,0);assert.match(foreign.stderr,/task access runtime/i);
+  await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
+});
+
+test("requires the complete task access runtime even when its declaration is absent",async()=>{
+  const f=await taskAccessFixture();
+  const buildPath=path.join(f.candidate,"BUILD.json");
+  const build=JSON.parse(await readFile(buildPath,"utf8"));
+  delete build.taskAccessRuntime;
+  await writeFile(buildPath,JSON.stringify(build));
+  const complete=run(f);assert.equal(complete.status,0,complete.stderr);
+  await rm(path.join(f.candidate,taskAccessRuntime.worker));
+  const missing=run(f,["--stage"]);assert.notEqual(missing.status,0);assert.match(missing.stderr,/task access runtime/i);
+  await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
+});

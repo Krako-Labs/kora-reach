@@ -3,6 +3,7 @@ import { readReachBuildIdentity } from "./reach-build-identity.js";
 import { boundedReadOnlyProbe } from "./read-only-probe.js";
 import { ReachRequestAdmissionFence } from "./reach-request-admission.js";
 import { inspectDurableControlEffects } from "./reach-maintenance-evidence.js";
+import { closeTaskAccessProbes, openTaskAccessProbes, taskAccessProbeStatus } from "./task-access-isolation.js";
 import { registerControlWorkflow } from "./control-workflow.js";
 import { randomUUID } from "node:crypto";
 import type { Server as HttpServer } from "node:http";
@@ -72,6 +73,7 @@ export async function startHttpServer(
   // Inspect the actual running package once. Unsigned BUILD.json is only
   // provenance evidence, never an assertion that deployment is certified.
   const runtimeBuild = await readReachBuildIdentity();
+  openTaskAccessProbes(services.fileService);
   const app = express();
   // Installed only after the live services are initialized. The fixture gate
   // fails closed until the server owns its own idle inspection.
@@ -148,7 +150,7 @@ export async function startHttpServer(
   const activeRequests = new Set<ActiveRequest>();
   let activeMcpRequests = 0;
   let pendingResume: Promise<void> | undefined;
-  const oauthProvider = config.oauthEnabled ? new ReachOAuthProvider(config) : undefined;
+  const oauthProvider = config.oauthEnabled ? new ReachOAuthProvider(config, services.fileService.policy) : undefined;
   if (oauthProvider) {
     app.get("/.well-known/oauth-protected-resource", (_request, response) => {
       response.set("Access-Control-Allow-Origin", "*").json({
@@ -193,10 +195,10 @@ export async function startHttpServer(
     ? await ReachJobManager.open(config, services.processManager, services.fileService)
     : undefined;
   services.repairJobs = reachJobs;
-  const reachNodes = persistentServicesEnabled
+  const reachNodes = (persistentServicesEnabled || config.oauthEnabled)
     ? await ReachNodeRegistry.open(config).catch(async error => { await reachJobs?.close(); throw error; })
     : undefined;
-  // The Console's persistent node registry is the source of local identity.
+  // Remote OAuth clients also need a stable device ID when the local console is disabled.
   // Do not generate temporary IDs for preflight requests.
   services.nodeIdentity = reachNodes?.identity();
   const reachGoals = reachJobs && reachNodes ? new ReachGoalStore(config.reachStateDirectory, reachJobs, reachNodes.identity()) : undefined;
@@ -205,6 +207,8 @@ export async function startHttpServer(
     // This check is for disposable Vitest Node instances only. It is NOT a
     // cross-process lease, and cannot authorize an operational update.
     if (!reachJobs || pendingResume || activeMcpRequests > 0) return false;
+    const probes = taskAccessProbeStatus(services.fileService);
+    if (probes.active || probes.queued || probes.unreaped) return false;
     if ((await boundedReadOnlyProbe(() => inspectDurableControlEffects(config.reachStateDirectory))) !== "idle") return false;
     try {
       if (reachJobs.list().some(job =>
@@ -249,6 +253,7 @@ export async function startHttpServer(
       idleConfirmed: false,
       activeMcpRequests,
       backgroundReconciliationActive: Boolean(pendingResume),
+      taskAccessProbes: taskAccessProbeStatus(services.fileService),
       jobInspectionAvailable: Boolean(jobs),
       // Status only. Never expose a job path, claim body, or an account identifier.
       durableControlEffects,
@@ -311,11 +316,13 @@ export async function startHttpServer(
       fullComputerAccess: services.fileService.policy?.fullComputerAccess ?? false,
       unrestrictedHostAccess: services.fileService.policy?.unrestrictedHostAccess ?? true,
       workspacePolicyEnabled: services.fileService.policy?.enabled ?? false,
+      policyCurrent: services.fileService.policy?.policyCurrent ?? true,
       workspaceRestricted: services.fileService.policy?.restricted ?? false,
       executionAllowed: services.fileService.policy?.allowExecution ?? true,
       executionSandboxed: false,
       // Runtime effective policy, never infer it from the disk file alone.
       accessDiagnosticsVersion: 1,
+      workspacePolicyDiagnosticsVersion: 1,
       elevatedExecutionRisk: (services.fileService.policy?.restricted ?? false) &&
         (services.fileService.policy?.allowExecution ?? false),
       oauthEnabled: config.oauthEnabled,
@@ -340,7 +347,8 @@ export async function startHttpServer(
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
     });
-    const server = createMcpServer(config, services);
+    const requestedTool = rpcMethod(request.body) === "tools/call" ? rpcToolName(request.body) : undefined;
+    const server = createMcpServer(config, services, requestedTool, response.locals.reachAuth);
     const activeRequest = { server };
     activeRequests.add(activeRequest);
     activeMcpRequests += 1;
@@ -431,6 +439,8 @@ export async function startHttpServer(
   const authCheckInterval = oauthProvider ? setInterval(checkAuth, 30_000).unref() : undefined;
   const close = async (): Promise<void> => {
     clearInterval(resumeInterval);
+    const probes = await closeTaskAccessProbes(services.fileService);
+    if (probes.active || probes.unreaped) console.error("Task access probe cleanup remains unverified");
     await pendingResume;
     clearInterval(authCheckInterval);
     clearInterval(cleanupInterval);

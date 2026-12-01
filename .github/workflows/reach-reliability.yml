@@ -28,6 +28,15 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: apps/reach-node/package-lock.json
+      - name: Provide rsync 3 for POSIX transfer checks
+        run: |
+          if ! rsync --version | head -1 | grep -Eq 'version 3\.'; then
+            brew install rsync
+            echo "$(brew --prefix rsync)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix rsync)/bin:$PATH"
+          fi
+          rsync --version | head -1 | grep -E 'version 3\.'
+          test "$(id -u)" -ne 0
       - name: Install Reach Node dependencies
         working-directory: apps/reach-node
         run: npm ci --ignore-scripts

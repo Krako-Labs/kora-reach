@@ -57,9 +57,53 @@ async function inventory(root, allowDependencies=false) {
   return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
 }
 const allowed=["BUILD.json","apps/reach-node/package.json","apps/reach-node/package-lock.json"];
+const taskAccessRuntime = {
+  version: 1,
+  supervisor: "apps/reach-node/dist/src/task-access-isolation.js",
+  worker: "apps/reach-node/dist/src/task-access-worker.js",
+  protocol: "apps/reach-node/dist/src/task-access-protocol.js",
+};
+
+// Older candidates have no isolated task-access runtime. New candidates declare
+// its fixed dependency set so even deleting all three files cannot hide a miss.
+async function verifyTaskAccessRuntime(root, declaration) {
+  if (declaration !== undefined &&
+      (!declaration || typeof declaration !== "object" || Array.isArray(declaration) ||
+       Object.keys(declaration).length !== Object.keys(taskAccessRuntime).length ||
+       Object.keys(taskAccessRuntime).some(key => declaration[key] !== taskAccessRuntime[key]))) {
+    throw Error("Task access runtime declaration is invalid");
+  }
+  let found = 0;
+  for (const role of ["supervisor", "worker", "protocol"]) {
+    try { await ordinary(path.join(root, taskAccessRuntime[role]), "file"); found++; }
+    catch (error) {
+      if (error.code !== "ENOENT") throw Error("Task access runtime requires ordinary files");
+    }
+  }
+  if ((declaration !== undefined || found > 0) && found !== 3)
+    throw Error("Task access runtime is incomplete");
+}
+const managementSupport=["scripts/workspace-policy.mjs","docs/WORKSPACE_AUTHORIZATION.md"];
+async function payloadFiles(root) {
+  const support=[];
+  for(const name of managementSupport) {
+    try {
+      // Check the parent before reading: a source or staged scripts/docs alias
+      // must not redirect owner-management code outside the selected release.
+      await ordinary(path.dirname(path.join(root,name)),"directory");
+      await ordinary(path.join(root,name),"file");
+      support.push(name);
+    } catch(error) {if(error.code!=="ENOENT") throw error;}
+  }
+  // Older candidates have neither file. New candidates ship the fixed pair;
+  // no other repository scripts or documents are copied implicitly.
+  if(support.length!==0 && support.length!==managementSupport.length)
+    throw Error("Management support files must be present together");
+  return [...allowed,...support];
+}
 async function digest(root,distHash) {
   const filePairs=[];
-  for(const name of allowed) filePairs.push([name,createHash("sha256").update(await readFile(path.join(root,name))).digest("hex")]);
+  for(const name of await payloadFiles(root)) filePairs.push([name,createHash("sha256").update(await readFile(path.join(root,name))).digest("hex")]);
   return createHash("sha256").update(JSON.stringify({filePairs,distHash})).digest("hex");
 }
 async function main() {
@@ -84,6 +128,7 @@ async function main() {
     /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z][0-9A-Za-z.-]*)?$/.test(pkg.version);
   if(!validVersion || build.format!==1 || !/^[a-f0-9]{40}$/.test(build.commit) || build.nodePackageVersion!==pkg.version ||
     build.entrypoint!=="apps/reach-node/dist/src/server.js" || build.productionCertified!==false) throw Error("Candidate build identity invalid");
+  await verifyTaskAccessRuntime(candidate, build.taskAccessRuntime);
   const distHash=await inventory(sourceDist), payloadDigest=await digest(candidate,distHash);
   const actualState=await realpath(state), actualCandidate=await realpath(candidate);
   const actualNodeDir=await proposedPhysicalPath(settings.nodeDir);
@@ -109,7 +154,7 @@ async function main() {
   } catch(error) {if(error.code!=="ENOENT") throw error;}
   const pending=await mkdtemp(path.join(releases,".pending-"));
   try {
-    for(const name of allowed) {const dest=path.join(pending,name);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(candidate,name),dest,{force:false,errorOnExist:true});}
+    for(const name of await payloadFiles(candidate)) {const dest=path.join(pending,name);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(candidate,name),dest,{force:false,errorOnExist:true});}
     const copiedDist=path.join(pending,"apps/reach-node/dist");
     await cp(sourceDist,copiedDist,{recursive:true,force:false,errorOnExist:true});
     if(await digest(pending,await inventory(copiedDist))!==payloadDigest) throw Error("Candidate changed while being staged");

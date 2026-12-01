@@ -27,6 +27,7 @@ import { errorMessage } from "./errors.js";
 import type { WorkspacePolicy } from "./workspace-policy.js";
 import { ReachAudit } from "./reach-audit.js";
 import { expandPath } from "./paths.js";
+import { stageOutput } from "./staged-delivery.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -181,6 +182,9 @@ export class FileService {
     this.policy = options.policy;
     this.audit = options.audit ?? new ReachAudit("", false);
   }
+
+  /** Read-only launch context; reading it performs no target filesystem I/O. */
+  get defaultCwd(): string { return this.#options.defaultCwd; }
 
   resolve(inputPath: string, cwd?: string, mutation = false): string {
     const base = cwd
@@ -347,6 +351,10 @@ export class FileService {
       totalBytes: info.size,
       mode,
     };
+  }
+
+  async stageNewFile(content: string, encoding: FileContentEncoding): Promise<Record<string, unknown>> {
+    return stageOutput(this, decodeContent(content, encoding), encoding, this.#options.maxChunkBytes);
   }
 
   async uploadChunk(

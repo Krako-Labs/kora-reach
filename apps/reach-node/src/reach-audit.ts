@@ -5,6 +5,7 @@ import { PolicyDenied, type WorkspaceAccessMode } from "./workspace-policy.js";
 import { sanitizeAuditValue } from "./control-redaction.js";
 
 export class AuditUnavailable extends Error {
+  readonly code = "AUDIT_UNAVAILABLE";
   constructor() { super("Local audit unavailable; inspect operation state before retrying"); }
 }
 export class ReachAudit {
@@ -36,6 +37,11 @@ export class ReachAudit {
 
   startup(digest: string | undefined, allowExecution: boolean, mode: WorkspaceAccessMode): void {
     this.#append({ surface: "node", action: "policy_loaded", outcome: "completed", id: randomUUID(), digest, allowExecution, mode });
+  }
+
+  policyChanged(previousRevision: string, revision: string, allowExecution: boolean, mode: WorkspaceAccessMode): void {
+    this.#append({ surface: "node", action: "policy_changed", outcome: "completed", id: randomUUID(),
+      previousRevision, revision, allowExecution, mode });
   }
 
   async run<T>(surface: "mcp" | "console", action: string, operation: () => Promise<T> | T): Promise<T> {

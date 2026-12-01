@@ -4,8 +4,10 @@ import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 
+import { admitHostExecution, executionScopeSchema } from "./workspace-policy.js";
 import type { AppConfig } from "./config.js";
 import type { FileService } from "./file-service.js";
+import { processResult } from "./exec-tools.js";
 import type { ProcessManager } from "./process-manager.js";
 import { runAuditedTool } from "./tool-result.js";
 
@@ -33,16 +35,17 @@ export function registerKoraTools(
 ): void {
   server.registerTool("kora_local_task", {
     title: "Run a KORA local task without new model inference",
-    description: "Run KORA's deterministic/local-first CLI on this computer. Detect tests, organize files, reuse local cache, verify locally and return execution statistics. NEVER invokes Codex or an LLM inside this tool; if it cannot solve the task, reason about its failure in the current ChatGPT or Claude conversation and use MCP file/exec tools to apply a fix. File organization changes files; require approval before use.",
+    description: "Run KORA's deterministic/local-first CLI with the service account's host permissions in an admitted working directory. Detect tests, organize files, reuse local cache, verify locally and return execution statistics. NEVER invokes Codex or an LLM inside this tool; if it cannot solve the task, reason about its failure in the current ChatGPT or Claude conversation and use MCP file/exec tools to apply a fix. File organization changes files; require approval before use.",
     inputSchema: {
+      executionScope: executionScopeSchema.optional(),
       task: z.string().trim().min(5).max(2000),
       workdir: z.string().optional().describe("An existing authorized workspace directory."),
       yieldTimeMs: z.number().int().min(0).max(30000).default(10000),
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-  }, async ({ task, workdir, yieldTimeMs }) =>
+  }, async ({ executionScope, task, workdir, yieldTimeMs }) =>
     runAuditedTool(files.audit, "kora_local_task", async () => {
-      files.policy?.execution();
+      admitHostExecution(files.policy, executionScope);
       const cwd = files.resolve(".", workdir);
       const cli = locateKoraCli();
       const sessionId = processes.start({
@@ -55,7 +58,7 @@ export function registerKoraTools(
       await processes.waitForExit(sessionId, yieldTimeMs);
       const result = await processes.read(sessionId, { maxOutputBytes: config.maxOutputBytes });
       return {
-        ...result,
+        ...processResult(result, files),
         inferenceMode: "deterministic/local only; no additional model call",
         modelEscalation: false,
         note: "A nonzero exit code can mean the local test failed and requires reasoning in the current chat. The tool never falls back to a second provider.",

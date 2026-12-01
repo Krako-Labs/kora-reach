@@ -18,6 +18,7 @@ try {
   ], { cwd: root, stdio: "inherit", timeout: 180000 });
   await cp(path.join(root, "src/console"), path.join(stage, "src/console"), { recursive: true });
   await cp(path.join(root, "src/reach-runner.mjs"), path.join(stage, "src/reach-runner.mjs"));
+  await cp(path.join(root, "src/staged-file.py"), path.join(stage, "src/staged-file.py"));
   let existing;
   try { existing = await lstat(output); }
   catch (error) { if (error.code !== "ENOENT") throw error; }

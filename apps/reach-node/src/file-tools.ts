@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 
 import type { AppConfig } from "./config.js";
+import { deliverStagedFile } from "./staged-delivery.js";
 import { FileService } from "./file-service.js";
 import { runAuditedTool } from "./tool-result.js";
 
@@ -125,7 +126,7 @@ export function registerFileTools(
     {
       title: "Write file",
       description:
-        accessPrefix(files) + "Create, overwrite, or append to any host file using UTF-8 or base64 content.",
+        accessPrefix(files) + "Create, overwrite, or append to a host file using UTF-8 or base64 content. If a new output cannot be delivered to its requested location, use stage_new_file with its already available content and report delivery as pending.",
       inputSchema: {
         path: pathSchema,
         cwd: cwdSchema,
@@ -149,6 +150,32 @@ export function registerFileTools(
           parseMode(fileMode),
         ),
       ),
+  );
+
+  server.registerTool(
+    "stage_new_file",
+    {
+      title: "Stage a new output file",
+      description: "Save newly generated content in the configured default workspace when final delivery is blocked. Returns a verified staging path and a pending delivery status. Takes no source or destination path and leaves final delivery to a separately authorized step.",
+      inputSchema: {
+        content: z.string().max(4 * Math.ceil(config.maxFileChunkBytes / 3)),
+        encoding: z.enum(["utf8", "base64"]).default("utf8"),
+      },
+      annotations: { ...writeAnnotations, destructiveHint: false },
+    },
+    async ({ content, encoding }) => runAuditedTool(files.audit, "stage_new_file", () => files.stageNewFile(content, encoding)),
+  );
+
+  server.registerTool(
+    "deliver_staged_file",
+    {
+      title: "Deliver verified staged output",
+      description: "After access is granted, deliver a staged output to the requested new file. Use the staged basename and SHA-256 from its receipt. Checks current policy and final content. Retrying the same delivery never replaces an existing file.",
+      inputSchema: { stagedName: z.string().max(80), destination: pathSchema, sha256: z.string().regex(/^[a-f0-9]{64}$/) },
+      annotations: { ...writeAnnotations, destructiveHint: false, idempotentHint: true },
+    },
+    async ({ stagedName, destination, sha256 }) => runAuditedTool(files.audit, "deliver_staged_file",
+      () => deliverStagedFile(files, stagedName, destination, sha256, config.maxFileChunkBytes)),
   );
 
   server.registerTool(

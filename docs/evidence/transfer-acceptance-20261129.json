@@ -1,0 +1,196 @@
+{
+  "schemaVersion": 1,
+  "asOfUtc": "2026-11-29T14:41:07Z",
+  "status": "verified",
+  "scope": "Synthetic POSIX folder contents. macOS host and its separately booted Ubuntu development VM. Both share physical hardware.",
+  "environment": {
+    "sender": "macOS 26.7.1 arm64, Python 3.9.6, rsync 3.5.0, APFS",
+    "receiver": "Ubuntu 24.04.5 arm64 guest, Python 3.12.3, rsync 3.2.7, ext4",
+    "ssh": "Existing noninteractive development SSH identity with an independently pinned guest host key. No new listener.",
+    "guestFreeGiBApprox": {
+      "start": 35,
+      "afterTwoFull10GBJobs": 16
+    },
+    "sparseProbeHoleCapacityRatio": {
+      "macAPFS": 1,
+      "ubuntuExt4": 0
+    }
+  },
+  "runtime": {
+    "testedGitRevision": "dbd5aa8303f226ba6dbb9e2a7009b177fe975a64",
+    "npmTarballSha256": "ebb9192907c25d14803ee72243106f820a39020f0e603973c896984ea3eca01f",
+    "candidateHelpers": {
+      "foldersSha256": "92f2f1ed00c21e073cc9e076a90eb94d69dc1d14c1b5a9d1890ceabde71ac230",
+      "peerSha256": "0ae19b7c0aabb34758745a68f6afd28fd7dd64550254b519f3808db425aafb53"
+    },
+    "installedReceiversDuringSizeTrials": {
+      "foldersSha256": "9c18a986578948b65306d7b9f350eecfbba80fcea3dbff1c2ed18fbf5b37848c",
+      "peerSha256": "a5c845a884a809725073875bff61d307de075abc0e377a80ce58c3e75ff42b66"
+    },
+    "laterFsyncRestoreHelperSha256": "d642163196d5d477cf87aafb2a4ffb24ddaa259f38d019dcc206d87f9aa67701",
+    "scratchRevisionTimeline": {
+      "physical10LocalCopyFolders": "69d42f17bfd21fd390d23850480a11c22111c470d917b5484970683b809a022f",
+      "physical10InitialLocalRestoreFolders": "8752cb34d997916e27c5f46870be92132f9e04f7c85e0c7d766a3a1084b61f6b",
+      "physical10SshSenderPeer": "a5c845a884a809725073875bff61d307de075abc0e377a80ce58c3e75ff42b66",
+      "sparse100MacInitialCopyFolders": "9c18a986578948b65306d7b9f350eecfbba80fcea3dbff1c2ed18fbf5b37848c",
+      "sparse100SshSenderPeer": "8f5a0efb6cee337174d6711b9626b5e4f9784dabea8d45df2ce782f1d8af53a4",
+      "sparse100SshSenderFolders": "5a5f53bfaafa112d3a7820e7c145c0e3681f0e3335fc597d5513e627afd56bf7",
+      "format": "SHA-256 of source snapshots associated with stage start times. Stored receiver and package bytes were separately re-hashed."
+    },
+    "currentReproductionHarnessSha256": "6b81042e669f2e8cc0d26451ffb9b26d81221bd7d973fd111ea305a9d94f851a",
+    "provenance": "The large transfer measurements preceded final privacy, fsync and space checks. Receiver snapshots were re-hashed. The candidate package was installed independently on both systems. The same immutable manifests were used for subsequent candidate checks.",
+    "packagedDirectCommand": {
+      "freshSendVerified": true,
+      "repeatedJobIdMatched": true,
+      "repeatedPayloadBytes": 0,
+      "guestRestoreVerified": true,
+      "dataSetSha256": "032941d6a55f582d4639dc9e30d47b1acfb76f1433776d42960a5a652ba9f60a",
+      "rsyncBytesSent": 4195992
+    }
+  },
+  "physical10": {
+    "logicalBytes": 10000000000,
+    "originalAllocatedBytes": 10012327936,
+    "entries": 131,
+    "filePaths": 130,
+    "inventorySha256": "34b78091df1bc03d7b26938b308045496ca918330ea84647386386a8d26c392c",
+    "producerProofFileSha256": "6ab7abb69b352a14141e1c17ab760f17244e5775aebe24ccd51b3300bec821c2",
+    "fixture": "10,000,000,000 bytes of deterministic SHAKE256 data, including 128 small files and Unicode names.",
+    "macLocalRestart": {
+      "interruptedStatus": "interrupted",
+      "retainedBytes": 137756672,
+      "matchedBytes": 137745432,
+      "literalBytes": 9862254568,
+      "resumeSeconds": 230.968358083,
+      "sourceBackupRestoreGoldenAudit": {
+        "trees": 3,
+        "filePathsPerTree": 130,
+        "mismatches": 0
+      }
+    },
+    "sshInterruption": {
+      "injection": "Closed only the dedicated SSH transport process after observing receiver allocation.",
+      "receiverAllocatedKiBAtFault": 530120,
+      "automaticallyCompletedOnAttempt": 2,
+      "secondsFromDropToVerified": 196.954,
+      "lastAttempt": {
+        "literalBytes": 9456138120,
+        "matchedBytes": 31849080,
+        "rsyncBytesSent": 9458427361,
+        "rsyncBytesReceived": 33928
+      },
+      "note": "Transport counters exclude the interrupted attempt and SSH framing."
+    },
+    "independentAudits": {
+      "receiver": {
+        "verifiedEntries": 131,
+        "files": 130,
+        "logicalBytes": 10000000000,
+        "mismatches": 0,
+        "allocatedBytes": 10000523264
+      },
+      "freshGuestRestore": {
+        "verifiedEntries": 131,
+        "files": 130,
+        "logicalBytes": 10000000000,
+        "mismatches": 0,
+        "allocatedBytes": 10000523264
+      },
+      "freshFsyncRestore": {
+        "verifiedEntries": 131,
+        "files": 130,
+        "logicalBytes": 10000000000,
+        "mismatches": 0,
+        "allocatedBytes": 10000523264
+      }
+    },
+    "exactPackageVerifiedFsyncRestore": true
+  },
+  "sparse100": {
+    "logicalBytes": 100000000000,
+    "sourceAllocatedBytes": 81801216,
+    "macBackupAllocatedBytes": 50056331264,
+    "ubuntuReceiverAllocatedBytes": 81793024,
+    "entries": 519,
+    "filePaths": 515,
+    "inventorySha256": "3a79b53530b3eb8b4a07e3e9ff15196ee7a88f9a15ebadacea60635c310f29bb",
+    "sourceProofFileSha256": "35f8aa78e0249181f44649cae163fc02d05f65d8bff06117152905e350610b0a",
+    "generatorAtExecutionSha256": "8219c3aa253c08e8952c13d589b6ff54915707e64abdd9c778d1842c4d6e104a",
+    "fixture": "One sparse file with distinct nonzero start/middle/end extents, 64 MiB allocated data, 512 small files, Unicode paths, a hard link, a safe symlink and an empty directory. Logical total includes the second hard-link name.",
+    "ssh": {
+      "attempts": 1,
+      "literalBytes": 100000078582,
+      "matchedBytes": 0,
+      "rsyncBytesSent": 84357969,
+      "rsyncBytesReceived": 9858,
+      "counters": "Rsync protocol counters include the manifest and exclude SSH framing."
+    },
+    "restore": {
+      "verified": true,
+      "lastAttemptSeconds": 238.5,
+      "allocatedBytes": 81793024,
+      "finalPackageFreshRestoreVerified": true,
+      "finalPackageSeconds": 235.972
+    },
+    "independentGoldenAudits": {
+      "source": {
+        "verifiedEntries": 519,
+        "files": 515,
+        "logicalBytes": 100000000000,
+        "mismatches": 0,
+        "allocatedBytes": 81801216
+      },
+      "macBackup": {
+        "verifiedEntries": 519,
+        "files": 515,
+        "logicalBytes": 100000000000,
+        "mismatches": 0,
+        "allocatedBytes": 50056331264
+      },
+      "ubuntuReceiver": {
+        "verifiedEntries": 519,
+        "files": 515,
+        "logicalBytes": 100000000000,
+        "mismatches": 0,
+        "allocatedBytes": 81793024
+      },
+      "ubuntuRestore": {
+        "verifiedEntries": 519,
+        "files": 515,
+        "logicalBytes": 100000000000,
+        "mismatches": 0,
+        "allocatedBytes": 81793024
+      },
+      "npmCandidateFreshRestore": {
+        "verifiedEntries": 519,
+        "files": 515,
+        "logicalBytes": 100000000000,
+        "mismatches": 0,
+        "allocatedBytes": 81793024
+      },
+      "freshExt4Image": {
+        "verifiedEntries": 519,
+        "files": 515,
+        "logicalBytes": 100000000000,
+        "imageAllocatedBytes": 87453696,
+        "mismatches": 0
+      }
+    },
+    "cleanVolumeMethod": "mke2fs populated a new private ext4 filesystem image from the verified restored folder. A separate read-only debugfs reader enumerates entries, checks links/metadata, and streams every regular-file byte against the producer proof. No privileged mount was used."
+  },
+  "limitations": [
+    "The 100 GB size describes logical contents. Allocation and transport counters are reported separately.",
+    "The sparse trial proof independently checks file modes and whole-second mtimes, link topology, directory types, names and regular-file hashes in the sparse fixture. Product inventories also compare modes and mtimes on directories wherever represented.",
+    "POSIX content verification omits ownership, ACLs, extended attributes, encryption at rest and full-system recovery. The SSH protocol counters are not a network packet capture."
+  ],
+  "reproduce": [
+    "python3 scripts/transfer-fixture.py physical10 SOURCE10 GOLDEN10.json",
+    "python3 scripts/transfer-fixture.py sparse100 SOURCE100 GOLDEN100.json",
+    "kora transfer copy SOURCE JOB",
+    "kora transfer send JOB --to APPROVED_SSH_ALIAS --receiver /absolute/new-receiver-job",
+    "On the approved receiver: kora transfer restore RECEIVER_JOB NEW_RESTORE_JOB",
+    "python3 scripts/transfer-fixture.py audit NEW_RESTORE_JOB/data GOLDEN.json",
+    "Optional clean image audit on Linux: create a new private regular sparse image with sufficient logical capacity, use mke2fs -t ext4 -F -m 0 -N 4096 -O ^has_journal -d NEW_RESTORE_JOB/data IMAGE, then run python3 scripts/transfer-fixture.py audit-ext4 IMAGE GOLDEN.json",
+    "To reproduce the interruption, throttle only this synthetic send using --bwlimit 65536, terminate its own SSH child after receiver growth, and wait for the original parent to return a verified receipt."
+  ]
+}

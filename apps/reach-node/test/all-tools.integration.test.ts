@@ -16,6 +16,7 @@ const CORE_TOOLS = [
   "apply_patch",
   "chmod_path",
   "copy_path",
+  "deliver_staged_file",
   "download_file",
   "exec_command",
   "hash_file",
@@ -23,11 +24,13 @@ const CORE_TOOLS = [
   "list_processes",
   "make_directory",
   "move_path",
+  "reach_workspace_policy",
   "read_file",
   "read_process",
   "remove_path",
   "replace_in_file",
   "run_script",
+  "stage_new_file",
   "stat_path",
   "terminate_process",
   "upload_file",
@@ -36,17 +39,17 @@ const CORE_TOOLS = [
 ] as const;
 
 const CONTROL_TOOLS = [
-  "browser_back", "browser_click", "browser_dialog_accept", "browser_dialog_dismiss",
+  "browser_back", "browser_check_selection", "browser_click", "browser_dialog_accept", "browser_dialog_dismiss",
   "browser_fill", "browser_forward", "browser_get_attribute", "browser_get_tab",
   "browser_get_text", "browser_list_tabs", "browser_navigate", "browser_press",
   "browser_reload", "browser_screenshot", "browser_select", "browser_snapshot",
-  "browser_start", "browser_status", "browser_stop", "browser_wait_for",
+  "browser_start", "browser_status", "browser_stop", "browser_upload_handoff", "browser_upload_status", "browser_wait_for",
   "computer_activate", "computer_click", "computer_double_click", "computer_list_apps",
   "computer_list_windows", "computer_press", "computer_screenshot", "computer_scroll",
   "computer_status", "computer_type",
 ] as const;
 
-const ALL_TOOLS = ["reach_preflight", "reach_goal_create", "reach_goal_record_verification", "reach_goal_status", "reach_job_start", "reach_job_list", "reach_job_status", "reach_job_stop", "control_begin", "control_discover", "control_run", "control_frame", "control_status", "control_repair", ...CORE_TOOLS, ...CONTROL_TOOLS, "kora_local_task", "computer_live_view", "computer_live_frame", "background_computer_status", "background_app_state", "background_app_action"] as const;
+const ALL_TOOLS = ["reach_preflight", "reach_probe_workspace_write", "reach_goal_create", "reach_goal_reconcile", "reach_goal_check", "reach_goal_record_verification", "reach_goal_status", "reach_job_start", "reach_job_list", "reach_job_status", "reach_job_stop", "control_begin", "control_discover", "control_observe", "control_run", "control_frame", "control_status", "control_repair", ...CORE_TOOLS, ...CONTROL_TOOLS, "kora_local_task", "computer_live_view", "computer_live_frame", "background_computer_status", "background_app_state", "background_app_action"] as const;
 
 type ToolName = (typeof ALL_TOOLS)[number];
 type ToolResult = Awaited<ReturnType<Client["callTool"]>>;
@@ -180,13 +183,48 @@ describe.sequential("all registered MCP tools", () => {
     expect(JSON.stringify(result)).not.toContain("mcp-token");
   });
 
+  it("inspects the applied workspace policy without adding a remote owner grant tool", async () => {
+    const result = await callOk("reach_workspace_policy");
+    expect(result).toMatchObject({ contractVersion: "reach-workspace-policy/1",
+      ownerManagement: { remoteGrantToolAvailable: false, requiresExplicitOwnerAuthorization: true },
+      principal: { humanUserVerified: false, ownerAdministrationGranted: false },
+    });
+    const listed = await client.listTools();
+    expect(listed.tools.find(tool => tool.name === "reach_workspace_policy")?.annotations?.readOnlyHint).toBe(true);
+    expect(listed.tools.map(tool => tool.name)).not.toContain("reach_workspace_grant");
+  });
+
   it("publishes the exact tool inventory and annotations", async () => {
     const listed = await client.listTools();
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([...ALL_TOOLS].sort());
+    const goalReader = listed.tools.find(tool => tool.name === "reach_goal_check");
+    expect(goalReader?.annotations?.readOnlyHint).toBe(true);
+    expect(Object.keys(goalReader!.inputSchema.properties!).sort()).toEqual(["expectedNodeId", "goalId"]);
+    expect(listed.tools.find(tool => tool.name === "reach_goal_reconcile")?.annotations?.readOnlyHint).toBe(false);
+    const selection = listed.tools.find(tool => tool.name === "browser_check_selection");
+    expect(selection?.annotations?.readOnlyHint).toBe(true);
+    expect(selection?.inputSchema.properties).toHaveProperty("expectedDocumentUrl");
+    const handoff = listed.tools.find(tool => tool.name === "browser_upload_handoff");
+    expect(handoff?.inputSchema.properties).toHaveProperty("mode");
+    expect(listed.tools.find(tool => tool.name === "browser_upload_status")?.annotations?.readOnlyHint).toBe(true);
     for (const tool of listed.tools) {
       expect(tool.inputSchema.type).toBe("object");
       expect(tool.annotations).toBeDefined();
     }
+  });
+
+  it("checks an upload handoff through MCP without opening an external browser request", async () => {
+    const result = await client.callTool({
+      name: "browser_upload_status",
+      arguments: {
+        destination: "https://upload.example.test/drafts/synthetic/attachments",
+        browserSession: "inventory-fixture",
+        accountScope: "fixture-account",
+        files: [{ name: "synthetic.txt", sha256: createHash("sha256").update("fixture").digest("hex") }],
+      },
+    });
+    expect(result.isError).not.toBe(true);
+    expect(structured(result)).toMatchObject({ requestHostHandoff: false, uploadVerified: false });
   });
 
   it("executes, polls, writes to, times out, lists, and terminates processes", async () => {
@@ -349,6 +387,18 @@ describe.sequential("all registered MCP tools", () => {
       recursive: false,
     })).toMatch(/ENOENT|no such file/i);
 
+    expect(await callError("stage_new_file", {
+      content: "invalid!", encoding: "base64",
+    })).toMatch(/invalid base64/i);
+    const receipt = await callOk("stage_new_file", { content: "KORA delivery test" });
+    try {
+      const args = { stagedName: path.basename(String(receipt.path)), sha256: receipt.sha256,
+        destination: path.join(testRoot, "text/nested/delivery.txt") };
+      expect(await callOk("deliver_staged_file", args)).toMatchObject({ status: "delivered", existing: false });
+      expect(await callOk("deliver_staged_file", args)).toMatchObject({ verified: true, existing: true });
+    } finally {
+      await callOk("remove_path", { path: receipt.path });
+    }
     const unicodeText = "A😀한글B";
     await callOk("write_file", {
       path: "text/nested/unicode.txt",
