@@ -136,12 +136,26 @@ async function publishManagedEndpoint(directory: string, record: ManagedEndpoint
   await syncProfile(directory);
 }
 
+const managedEndpointRemovals = new Map<string, Promise<void>>();
+
 async function removeManagedEndpoint(directory: string, expected: ManagedEndpoint): Promise<void> {
-  const current = await readManagedEndpoint(directory);
-  if (!current) return;
-  if (JSON.stringify(current) !== JSON.stringify(managedEndpointSchema.parse(expected))) throw managedSessionError();
-  await rm(path.join(directory, MANAGED_ENDPOINT));
-  await syncProfile(directory);
+  const normalized = managedEndpointSchema.parse(expected);
+  const key = JSON.stringify(normalized);
+  const existing = managedEndpointRemovals.get(key);
+  if (existing) return existing;
+  // Exit, explicit stop and stale-record recovery can share this generation.
+  // Join only its active cleanup; never cache a settled result or ignore its error.
+  const pending = (async () => {
+    const current = await readManagedEndpoint(directory);
+    if (!current) return;
+    if (JSON.stringify(current) !== JSON.stringify(normalized)) throw managedSessionError();
+    await rm(path.join(directory, MANAGED_ENDPOINT));
+    await syncProfile(directory);
+  })().finally(() => {
+    if (managedEndpointRemovals.get(key) === pending) managedEndpointRemovals.delete(key);
+  });
+  managedEndpointRemovals.set(key, pending);
+  return pending;
 }
 
 function processAlive(pid: number): boolean {

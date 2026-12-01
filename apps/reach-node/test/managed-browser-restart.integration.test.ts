@@ -1,10 +1,12 @@
 import http from "node:http";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { syncBuiltinESMExports } from "node:module";
 import { fork, spawnSync, type ChildProcess } from "node:child_process";
-import { chmod, link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { chmod, link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { PlaywrightBrowserAdapter } from "../src/adapters/playwright-browser.js";
 
@@ -372,6 +374,141 @@ await withGoalWriter(process.argv[2], async () => {
     test.trackChrome(browser.managedPid()!);
     expect((await browser.status()).connected).toBe(true);
     await browser.stop(true);
+  }, 45_000);
+
+  // Regression: KR-PERM-002 — exit cleanup unlinked the descriptor while stop held another fd.
+  // Found by /qa on 2026-12-01. Actual Chrome and filesystem; barriers only control ordering.
+  it.each([
+    ["owning adapter", false, false, false],
+    ["recovered adapter", true, false, false],
+    ["recovered adapter through an aliased parent", true, true, false],
+    ["recovered adapter with a replaced descriptor", true, false, true],
+  ] as const)("coalesces owned endpoint cleanup for the %s", async (mode, recovered, alias, replace) => {
+    const test = await fixture();
+    const owner = new PlaywrightBrowserAdapter(test.profile);
+    await owner.start();
+    const pid = owner.managedPid()!;
+    test.trackChrome(pid);
+    const file = path.join(test.profile, ".kora-managed-endpoint.json");
+    const original = await readFile(file, "utf8");
+    let recoveryProfile = test.profile;
+    if (alias) {
+      const parentAlias = path.join(test.directory, "parent-alias");
+      await symlink(test.directory, parentAlias);
+      recoveryProfile = path.join(parentAlias, "profile");
+    }
+    const profiles = new Set([test.profile, recoveryProfile]);
+    const files = new Set([...profiles].map(profile => path.join(profile, ".kora-managed-endpoint.json")));
+    const stopper = recovered ? new PlaywrightBrowserAdapter(recoveryProfile) : owner;
+    if (recovered) {
+      await owner.close();
+      await stopper.listTabs();
+    }
+    const scope = new AsyncLocalStorage<"stop">();
+    const gate = () => {
+      let release!: () => void;
+      const promise = new Promise<void>(resolve => { release = resolve; });
+      return { promise, release };
+    };
+    const firstRead = gate(), stopAfterExit = gate(), allowReads = gate(), opened = gate(), unlinked = gate();
+    const actual = { lstat: fs.lstat, open: fs.open, rm: fs.rm, kill: process.kill };
+    let armed = false, exitChecks = 0, cleanupReads = 0, expectedReaders = 0, handles = 0, removals = 0;
+    const stats: Array<{ caller: string; before: number; after?: number }> = [];
+    const probes = [
+      vi.spyOn(fs, "lstat").mockImplementation(((...args: Parameters<typeof fs.lstat>) => {
+        if (armed && profiles.has(String(args[0]))) {
+          cleanupReads++;
+          firstRead.release();
+          return allowReads.promise.then(() => Reflect.apply(actual.lstat, fs, args));
+        }
+        return Reflect.apply(actual.lstat, fs, args);
+      }) as typeof fs.lstat),
+      vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+        const handle = await Reflect.apply(actual.open, fs, args);
+        if (!armed || !files.has(String(args[0]))) return handle;
+        const caller = scope.getStore() ?? "exit";
+        const observed = { caller, before: (await handle.stat()).nlink } as typeof stats[number];
+        stats.push(observed);
+        const stat = handle.stat.bind(handle);
+        if (caller === "stop" && expectedReaders > 1) {
+          handle.stat = (async (...options: Parameters<typeof handle.stat>) => {
+            await unlinked.promise;
+            const info = await Reflect.apply(stat, handle, options);
+            observed.after = Number(info.nlink);
+            return info;
+          }) as typeof handle.stat;
+        }
+        if (++handles === expectedReaders) opened.release();
+        await opened.promise;
+        return handle;
+      }),
+      vi.spyOn(fs, "rm").mockImplementation(async (...args: Parameters<typeof fs.rm>) => {
+        await Reflect.apply(actual.rm, fs, args);
+        if (armed && files.has(String(args[0]))) { removals++; unlinked.release(); }
+      }),
+      vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: string | number) => {
+        if (target === pid && signal === "SIGTERM") armed = true;
+        try { return actual.kill(target, signal); }
+        catch (error) {
+          if (armed && target === pid && signal === 0 && (error as NodeJS.ErrnoException).code === "ESRCH" &&
+              ++exitChecks === 2) stopAfterExit.release();
+          throw error;
+        }
+      }) as typeof process.kill),
+    ];
+    syncBuiltinESMExports();
+    try {
+      const stopped = scope.run("stop", () => stopper.stop(true)).then(
+        value => ({ value, error: undefined }),
+        error => ({ value: undefined, error: { code: error.code, message: error.message } }),
+      );
+      // Child exit runs its callback before the owner PID is reaped. After the second
+      // ESRCH check, stop has synchronously entered its cleanup before this continuation.
+      await Promise.all([firstRead.promise, stopAfterExit.promise]);
+      expectedReaders = cleanupReads;
+      const replacement = JSON.stringify({ ...JSON.parse(original), browserId: "00000000-0000-0000-0000-000000000000" });
+      if (replace) {
+        const temporary = path.join(test.profile, ".replacement-endpoint.json");
+        await writeFile(temporary, replacement, { mode: 0o600 });
+        await rename(temporary, file);
+      }
+      allowReads.release();
+      const result = await stopped;
+      console.info("MANAGED_CLEANUP_QA " + JSON.stringify({ mode, cleanupReads, handles, removals, stats, result }));
+      expect(cleanupReads).toBe(1);
+      expect(handles).toBe(1);
+      if (replace) {
+        expect(result.error).toMatchObject({ code: "CDP_UNAVAILABLE" });
+        expect(result.value).toBeUndefined();
+        expect(removals).toBe(0);
+        expect(await readFile(file, "utf8")).toBe(replacement);
+      } else {
+        expect(result.error).toBeUndefined();
+        expect(result.value).toMatchObject({ running: false, connected: false, managed: false });
+        expect(removals).toBe(1);
+        await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
+      }
+      expect(test.counts.writes).toBe(0);
+    } finally {
+      allowReads.release(); opened.release(); unlinked.release();
+      for (const probe of probes) probe.mockRestore();
+      syncBuiltinESMExports();
+    }
+    if (!recovered || replace) {
+      // Restore only our isolated dead-process record. A settled success or rejection
+      // must not bypass or permanently poison stale cleanup on the next start.
+      await writeFile(file, original, { mode: 0o600 });
+      const next = new PlaywrightBrowserAdapter(test.profile);
+      await next.start();
+      const nextPid = next.managedPid()!;
+      test.trackChrome(nextPid);
+      expect(nextPid).not.toBe(pid);
+      expect(JSON.parse(await readFile(file, "utf8")).pid).toBe(nextPid);
+      expect(await next.stop(true)).toMatchObject({ running: false, connected: false, managed: false });
+      await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(test.counts.writes).toBe(0);
+      console.info("MANAGED_CLEANUP_RESTART_QA " + JSON.stringify({ mode, previousOutcome: replace ? "rejected" : "removed", freshGeneration: true, stopped: true }));
+    }
   }, 45_000);
 
 });
