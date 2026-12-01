@@ -14,6 +14,13 @@ const codeExtension = /\.(?:js|mjs|cjs)$/;
 const sourceExtension = /^(?:apps\/reach-node\/src\/staged-file\.py)$|\.(?:ts|js|mjs|cjs|jxa|swift|html|css|svg|png|ico|woff2?|ttf)$/;
 const builtExtension = /^(?:apps\/reach-node\/dist\/src\/staged-file\.py)$|\.(?:js|mjs|cjs|json|map|ts|html|css|svg|png|ico|woff2?|ttf)$/;
 
+const taskAccessRuntime = {
+  version: 1,
+  supervisor: "apps/reach-node/dist/src/task-access-isolation.js",
+  worker: "apps/reach-node/dist/src/task-access-worker.js",
+  protocol: "apps/reach-node/dist/src/task-access-protocol.js",
+};
+
 export function parsePreviewArgs(args) {
   const values = new Map();
   const flags = new Set();
@@ -136,6 +143,7 @@ export async function collectPreviewInputs(root, { withMail = false } = {}) {
   ];
   const compiled = await listFiles(root, "apps/reach-node/dist/src", builtExtension);
   await requireFile(root, "apps/reach-node/dist/src/server.js");
+  for (const role of ["supervisor", "worker", "protocol"]) await requireFile(root, taskAccessRuntime[role]);
   await requireFile(root, "apps/reach-node/dist/src/reach-runner.mjs");
   const stagedAsset = "apps/reach-node/dist/src/staged-file.py";
   await requireFile(root, stagedAsset);
@@ -315,6 +323,7 @@ export async function packageLinuxPreview(args) {
       dependencyInstall: "npm ci --omit=dev --ignore-scripts --no-audit --no-fund",
       install: "node scripts/setup-linux.mjs --no-install",
       entrypoint: "apps/reach-node/dist/src/server.js",
+      taskAccessRuntime,
       sourceFiles: inputs.source.files, compiledFiles: inputs.built.files,
     };
     await writeFile(path.join(stage, "PREVIEW_BUILD.json"), JSON.stringify(manifest, null, 2) + "\n", { mode: 0o644, flag: "wx" });

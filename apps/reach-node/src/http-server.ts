@@ -3,6 +3,7 @@ import { readReachBuildIdentity } from "./reach-build-identity.js";
 import { boundedReadOnlyProbe } from "./read-only-probe.js";
 import { ReachRequestAdmissionFence } from "./reach-request-admission.js";
 import { inspectDurableControlEffects } from "./reach-maintenance-evidence.js";
+import { closeTaskAccessProbes, openTaskAccessProbes, taskAccessProbeStatus } from "./task-access-isolation.js";
 import { registerControlWorkflow } from "./control-workflow.js";
 import { randomUUID } from "node:crypto";
 import type { Server as HttpServer } from "node:http";
@@ -72,6 +73,7 @@ export async function startHttpServer(
   // Inspect the actual running package once. Unsigned BUILD.json is only
   // provenance evidence, never an assertion that deployment is certified.
   const runtimeBuild = await readReachBuildIdentity();
+  openTaskAccessProbes(services.fileService);
   const app = express();
   // Installed only after the live services are initialized. The fixture gate
   // fails closed until the server owns its own idle inspection.
@@ -205,6 +207,8 @@ export async function startHttpServer(
     // This check is for disposable Vitest Node instances only. It is NOT a
     // cross-process lease, and cannot authorize an operational update.
     if (!reachJobs || pendingResume || activeMcpRequests > 0) return false;
+    const probes = taskAccessProbeStatus(services.fileService);
+    if (probes.active || probes.queued || probes.unreaped) return false;
     if ((await boundedReadOnlyProbe(() => inspectDurableControlEffects(config.reachStateDirectory))) !== "idle") return false;
     try {
       if (reachJobs.list().some(job =>
@@ -249,6 +253,7 @@ export async function startHttpServer(
       idleConfirmed: false,
       activeMcpRequests,
       backgroundReconciliationActive: Boolean(pendingResume),
+      taskAccessProbes: taskAccessProbeStatus(services.fileService),
       jobInspectionAvailable: Boolean(jobs),
       // Status only. Never expose a job path, claim body, or an account identifier.
       durableControlEffects,
@@ -434,6 +439,8 @@ export async function startHttpServer(
   const authCheckInterval = oauthProvider ? setInterval(checkAuth, 30_000).unref() : undefined;
   const close = async (): Promise<void> => {
     clearInterval(resumeInterval);
+    const probes = await closeTaskAccessProbes(services.fileService);
+    if (probes.active || probes.unreaped) console.error("Task access probe cleanup remains unverified");
     await pendingResume;
     clearInterval(authCheckInterval);
     clearInterval(cleanupInterval);

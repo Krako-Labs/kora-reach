@@ -183,6 +183,9 @@ export class FileService {
     this.audit = options.audit ?? new ReachAudit("", false);
   }
 
+  /** Read-only launch context; reading it performs no target filesystem I/O. */
+  get defaultCwd(): string { return this.#options.defaultCwd; }
+
   resolve(inputPath: string, cwd?: string, mutation = false): string {
     const base = cwd
       ? expandPath(cwd, this.#options.defaultCwd)

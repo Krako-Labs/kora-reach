@@ -18,6 +18,12 @@ async function fixture() {
     "apps/reach-node/scripts/copy-assets.mjs": "// fixture asset copier\n",
     "apps/reach-node/scripts/build-server.mjs": "// fixture server builder\n",
     "apps/reach-node/scripts/build-ui.mjs": "// fixture UI builder\n",
+    "apps/reach-node/src/task-access-isolation.ts": "// fixture supervisor\n",
+    "apps/reach-node/src/task-access-worker.ts": "// fixture isolated worker\n",
+    "apps/reach-node/src/task-access-protocol.ts": "// fixture shared protocol\n",
+    "apps/reach-node/dist/src/task-access-isolation.js": "// fixture supervisor\n",
+    "apps/reach-node/dist/src/task-access-worker.js": "// fixture isolated worker\n",
+    "apps/reach-node/dist/src/task-access-protocol.js": "// fixture shared protocol\n",
     "apps/reach-node/src/server.ts": "export const fixture = true;\n",
     "apps/reach-node/src/mail-tools.ts": "export const configured = false;\n",
     "apps/reach-node/src/staged-file.py": "# staging fixture\n",
@@ -162,5 +168,36 @@ test("Linux packaging refuses a stale staged-file helper", async () => {
   try {
     await f.put("apps/reach-node/dist/src/staged-file.py", "# older helper\n");
     await assert.rejects(collectPreviewInputs(f.root), /staged-file\.py differs/);
+  } finally { await f.dispose(); }
+});
+
+
+// Value: protects=complete isolated diagnostic runtime in previews; fails_when=one fixed runtime artifact is omitted; why_new=server/runner guards do not cover the worker; seam=none; no_claim=real worker behavior or Linux installation
+for (const name of ["task-access-isolation", "task-access-worker", "task-access-protocol"]) {
+  test("Linux packaging refuses an incomplete task access runtime without " + name, async () => {
+    const f = await fixture();
+    try {
+      await rm(path.join(f.root, "apps/reach-node/dist/src/" + name + ".js"));
+      await assert.rejects(collectPreviewInputs(f.root), new RegExp(name + "\\.js"));
+    } finally { await f.dispose(); }
+  });
+}
+
+test("Linux source and compiled identity bind the task access worker independently", async () => {
+  const f = await fixture();
+  try {
+    const before = await collectPreviewInputs(f.root);
+    for (const name of ["task-access-isolation", "task-access-worker", "task-access-protocol"]) {
+      assert.ok(before.built.files.some(file => file.path === "apps/reach-node/dist/src/" + name + ".js"));
+      assert.ok(before.source.files.some(file => file.path === "apps/reach-node/src/" + name + ".ts"));
+    }
+    await f.put("apps/reach-node/dist/src/task-access-worker.js", "// changed worker\n");
+    const built = await collectPreviewInputs(f.root);
+    assert.notEqual(built.built.sha256, before.built.sha256);
+    assert.equal(built.source.sha256, before.source.sha256);
+    await f.put("apps/reach-node/src/task-access-worker.ts", "// changed worker source\n");
+    const source = await collectPreviewInputs(f.root);
+    assert.notEqual(source.source.sha256, built.source.sha256);
+    assert.equal(source.built.sha256, built.built.sha256);
   } finally { await f.dispose(); }
 });

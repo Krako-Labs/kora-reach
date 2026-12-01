@@ -62,6 +62,23 @@ A successful file check does not verify GitHub authentication, a website account
 
 The agent should not repeat a permanent denial without a relevant state change. It should continue independent admitted work, keep that work distinct from the blocked canonical task, and verify the real target before reporting completion.
 
+A timed-out task access check is **unknown**, not an access denial or a successful operation. Reach runs these read-only filesystem observations in supervised child processes so a stalled open does not occupy the main server's filesystem worker pool. It bounds the number of probe children and retains an occupied slot until the child actually exits. Sending a termination signal alone does not prove cleanup.
+
+This isolation covers the requested `taskAccess` observation. It does not turn ordinary file tools into cancellable operations or isolate every synchronous policy identity check. When a probe cannot finish, inspect the reported layer and continue other approved work. Recheck the affected target after a relevant mount, OS, policy or connection state change.
+
+| Diagnostic result | Safe next step |
+| --- | --- |
+| `probe_timeout_or_error` | Keep the operation unverified. Inspect the specific OS, mount or runtime condition before checking the same target again. |
+| `probe_still_running` | Wait for verified probe cleanup. Continue another approved task; do not add more probes for that target. |
+| `probe_capacity_exceeded` or `probe_queue_timeout` | Continue independent work and recheck when probe capacity is available. This is not a new permission request. |
+| `probe_service_closing` | Resume after the service is running and the original connection works. |
+| `probe_start_failed`, `probe_output_rejected` or `probe_context_unverified` | Inspect the installed runtime and policy. Do not trust a missing or invalid probe result. |
+| `authorization_unverified` | Verify the current connection grant before continuing this observation. Do not infer a workspace denial. |
+
+If an existing MCP client does not list the new diagnostic tools after an upgrade, use the installed owner's read-only `status` command through an already authorized local execution path. Keep the current connection and saved approvals. Tool-list absence alone does not establish a server outage. The CLI reports stored policy; verify the running build and actual tool behavior separately.
+
+
+
 <br />
 
 ## Revoke or replace a project
@@ -108,11 +125,11 @@ Install the new runtime before the first managed policy change. Managed v2 polic
 
 1. Stage a source-identified package and verify it in isolation.
 2. Preserve the existing policy, OAuth state, node ID, endpoint and browser profile.
-3. At a suitable maintenance point, activate the selected Reach service with the unchanged legacy policy.
+3. At a suitable maintenance point, activate the selected Reach service with its current policy unchanged.
 4. Verify the original connection and the exact running build.
-5. Apply the owner's approved project scope, then verify real work through that connection.
+5. Reuse the saved project scope. If the owner requested a missing scope, apply only that exact grant. Verify real work through the original connection.
 
-Before step 5, an old-binary rollback can retain the unchanged policy. After managed approval is activated, use a runtime that understands managed policy. **Do not restore an old policy or OAuth snapshot to make an old binary start.** That can restore revoked rights or lose refreshed credentials.
+Before the first managed grant, an old-binary rollback can retain the unchanged legacy policy. After managed approval is activated, every upgrade or rollback must use a runtime that understands managed policy. **Do not restore an old policy or OAuth snapshot to make an old binary start.** That can restore revoked rights or lose refreshed credentials.
 
 <br />
 

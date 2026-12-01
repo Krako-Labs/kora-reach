@@ -6,7 +6,7 @@ import { DEFAULT_MANAGED_BROWSER_PROFILE, MANAGED_BROWSER_ENDPOINT_NAME } from "
 import {
   captureRootIdentity, describeRootIdentities, inspectRootIdentity, policyHistoryDirectory, policyRecordDigest, policyRevision,
   readBoundedPolicyFile, readManagedPolicyHead, readManagedPolicyRecord, readPendingPolicyTransition,
-  readOwnerFile, unavailableRootIdentity, workspacePolicySchema, type WorkspacePolicyDocument, type WorkspaceRootIdentity,
+  readOwnerFile, unavailableRootIdentity, workspacePolicySchema, rootIdentitySchema, type WorkspacePolicyDocument, type WorkspaceRootIdentity,
 } from "./workspace-policy-storage.js";
 
 export type WorkspaceAccessMode = "legacy-unrestricted" | "restricted" | "full";
@@ -50,14 +50,18 @@ function canonicalTarget(target: string): string {
   }
 }
 
-interface PolicySnapshot {
-  schemaVersion: number;
-  mode: "restricted" | "full";
-  allowExecution: boolean;
-  revision: string;
-  managedRecord: string | null;
-  roots: WorkspaceRootIdentity[];
-}
+const policySnapshotSchema = z.object({
+  schemaVersion: z.number().int().min(1).max(2),
+  mode: z.enum(["restricted", "full"]),
+  allowExecution: z.boolean(),
+  revision: z.string().regex(/^[a-f0-9]{64}$/),
+  managedRecord: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+  roots: z.array(rootIdentitySchema).max(32),
+}).strict();
+type PolicySnapshot = z.infer<typeof policySnapshotSchema>;
+/** Private child-process context, never a user-supplied MCP input or a grant. */
+export const workspacePolicyProbeSeedSchema = policySnapshotSchema.nullable();
+export type WorkspacePolicyProbeSeed = z.infer<typeof workspacePolicyProbeSeedSchema>;
 export interface WorkspacePolicyChange {
   previousRevision: string;
   revision: string;
@@ -69,22 +73,46 @@ export class WorkspacePolicy {
   readonly enabled: boolean;
   readonly #file?: string;
   readonly #protected: string[];
+  readonly #probeOnly: boolean;
   #snapshot?: PolicySnapshot;
   #invalidated = false;
   #auditBlocked = false;
   #observer?: (change: WorkspacePolicyChange) => void;
 
-  constructor(config: AppConfig) {
+  constructor(config: Pick<AppConfig, "reachPolicyFile" | "reachStateDirectory" | "oauthStateFile">,
+    probeSeed?: WorkspacePolicyProbeSeed) {
     this.enabled = Boolean(config.reachPolicyFile);
+    this.#probeOnly = probeSeed !== undefined;
     this.#file = config.reachPolicyFile;
     this.#protected = config.reachPolicyFile ? [config.reachStateDirectory, config.oauthStateFile,
       config.reachPolicyFile, policyHistoryDirectory(config.reachPolicyFile),
       path.join(DEFAULT_MANAGED_BROWSER_PROFILE, MANAGED_BROWSER_ENDPOINT_NAME),
       ...["mcp-token", "approval-key", "settings.json", "start.sh"].map(name => path.join(path.dirname(config.reachPolicyFile!), name))].map(value => path.resolve(value)) : [];
-    if (this.#file) {
-      try { this.#snapshot = this.#readSnapshot(); }
-      catch { throw new Error("Invalid local workspace policy; startup refused"); }
+    if (probeSeed !== undefined) {
+      probeSeed = workspacePolicyProbeSeedSchema.parse(probeSeed);
+      if (Boolean(probeSeed) !== this.enabled) throw new PolicyDenied("POLICY_CHANGED");
     }
+    if (this.#file) {
+      try {
+        if (probeSeed) {
+          const raw = this.#rawPolicy();
+          if (policyRevision(raw) !== probeSeed.revision) throw new PolicyDenied("POLICY_CHANGED");
+          this.#snapshot = this.#snapshotFrom(raw, workspacePolicySchema.parse(JSON.parse(raw)), probeSeed.roots);
+          // Fresh children must retain the live server's legacy root pins. A
+          // new constructor must not silently approve a replaced root or alias.
+          if (JSON.stringify(this.#snapshot) !== JSON.stringify(probeSeed)) throw new PolicyDenied("POLICY_CHANGED");
+        } else this.#snapshot = this.#readSnapshot();
+      } catch {
+        if (probeSeed !== undefined) throw new PolicyDenied("POLICY_CHANGED");
+        throw new Error("Invalid local workspace policy; startup refused");
+      }
+    }
+  }
+
+  /** Control-state reads only; do not resolve or inspect any approved target. */
+  readOnlyProbeSeed(): WorkspacePolicyProbeSeed {
+    this.#assertCurrent();
+    return this.#snapshot ? structuredClone(this.#snapshot) : null;
   }
 
   // The callback records a validated transition before it can authorize a new effect.
@@ -95,7 +123,7 @@ export class WorkspacePolicy {
     return readBoundedPolicyFile(this.#file!);
   }
 
-  #snapshotFrom(raw: string, document: WorkspacePolicyDocument): PolicySnapshot {
+  #snapshotFrom(raw: string, document: WorkspacePolicyDocument, rootPins?: WorkspaceRootIdentity[]): PolicySnapshot {
     const record = readManagedPolicyRecord(this.#file!, raw);
     if (record) readOwnerFile(this.#file!);
     if (document.version === 2 && document.mode === "restricted" && document.revision && !record) {
@@ -104,7 +132,9 @@ export class WorkspacePolicy {
     if (document.version === 2 && document.mode === "full") {
       return { schemaVersion: 2, mode: "full", allowExecution: true, revision: policyRevision(raw), managedRecord: null, roots: [] };
     }
-    const roots = record?.roots ?? document.roots.map(root => {
+    if (rootPins && !record && JSON.stringify(rootPins.map(root => root.path)) !==
+        JSON.stringify(document.roots.map(root => path.resolve(root)))) throw new PolicyDenied("POLICY_CHANGED");
+    const roots = record?.roots ?? rootPins ?? document.roots.map(root => {
       try { return captureRootIdentity(root); }
       catch { return unavailableRootIdentity(root); }
     });
@@ -124,6 +154,9 @@ export class WorkspacePolicy {
       const record = readManagedPolicyRecord(this.#file, raw);
       const managedRecord = record ? policyRecordDigest(record) : null;
       const previous = this.#snapshot!;
+      if (this.#probeOnly && (revision !== previous.revision || managedRecord !== previous.managedRecord)) {
+        throw Error("Policy changed during read-only child observation.");
+      }
       if (revision === previous.revision && managedRecord === previous.managedRecord) {
         if (record) { readOwnerFile(this.#file); this.#invalidated = false; this.#auditBlocked = false; }
         return !this.#invalidated;

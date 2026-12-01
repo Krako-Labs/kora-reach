@@ -2,12 +2,19 @@
 // Build a source-identified Node service candidate, without local state or dependencies.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const taskAccessRuntime = {
+  version: 1,
+  supervisor: "apps/reach-node/dist/src/task-access-isolation.js",
+  worker: "apps/reach-node/dist/src/task-access-worker.js",
+  protocol: "apps/reach-node/dist/src/task-access-protocol.js",
+};
+
 const destination = process.argv[2];
 if (!destination || !path.isAbsolute(destination)) throw new Error("Provide an absolute output directory.");
 const git = args => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
@@ -18,6 +25,18 @@ if (git(["status", "--porcelain=v1", "--untracked-files=all"])) {
 }
 const commit = git(["rev-parse", "HEAD"]);
 execFileSync("npm", ["run", "build"], {cwd:path.join(root,"apps/reach-node"),stdio:"inherit"});
+// A child entrypoint is not imported by the server and can otherwise disappear
+// unnoticed from an incomplete build. Check all fixed runtime dependencies.
+for (const role of ["supervisor", "worker", "protocol"]) {
+  let info;
+  try { info = await lstat(path.join(root, taskAccessRuntime[role])); }
+  catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    throw Error("Task access runtime is incomplete: " + taskAccessRuntime[role]);
+  }
+  if (!info.isFile() || info.isSymbolicLink())
+    throw Error("Task access runtime must use ordinary files: " + taskAccessRuntime[role]);
+}
 const temporary = await mkdtemp(path.join(os.tmpdir(),"reach-package-"));
 try {
   const staged = path.join(temporary,"kora-reach-node");
@@ -38,6 +57,7 @@ try {
     node:process.versions.node,kind:"candidate",productionCertified:false,
     install:"cd apps/reach-node && npm ci --omit=dev",
     entrypoint:"apps/reach-node/dist/src/server.js",
+    taskAccessRuntime,
   },null,2)+"\n");
   await mkdir(destination,{recursive:true});
   const name = "kora-reach-node-"+commit.slice(0,12)+"-"+process.platform+"-"+process.arch+".tgz";

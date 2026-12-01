@@ -10,7 +10,8 @@ import { boundedReadOnlyProbe } from "./read-only-probe.js";
 import { inspectReachInstalledServices } from "./reach-installed-service-preflight.js";
 
 import type { VerifiedRequestAuth } from "./auth.js";
-import { taskAccessSchema, inspectTaskAccess, probeWorkspaceWrite } from "./task-access.js";
+import { taskAccessSchema, probeWorkspaceWrite } from "./task-access.js";
+import { inspectIsolatedTaskAccess } from "./task-access-isolation.js";
 
 const macPermissions = z.object({
   platform: z.enum(["darwin", "linux", "win32"]),
@@ -35,11 +36,8 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
     const buildIdentity = await readReachBuildIdentity();
     // Independent read-only probes run concurrently under one bounded deadline.
     // A stalled browser/CDP or native permission adapter cannot trap preflight.
-    const inspect = async (item: z.infer<typeof taskAccessSchema>) =>
-      await boundedReadOnlyProbe(() => inspectTaskAccess(services.fileService, item), 3_000) ?? {
-        operation: item.operation, state: "unknown", reason: "probe_timeout_or_error",
-        policy: "not_verified", observation: "not_verified", operationVerified: false,
-      };
+    const inspect = (item: z.infer<typeof taskAccessSchema>) =>
+      inspectIsolatedTaskAccess(config, services.fileService, item, requestAuth);
     const [managed, attached, rawPermissions, requestedAccess] = await Promise.all([
       services.browser ? boundedReadOnlyProbe(() => services.browser!.status()) : Promise.resolve(undefined),
       services.existingChrome

@@ -43,8 +43,55 @@ Use actual gStack plan review, code review, test audit, isolated browser QA and 
 
 Grant a disposable root, make authenticated file and shell calls through the real HTTP server, reconnect clients, restart the actual process using the same state, then revoke and prove denial with the old token. Include policy corruption, symlink/replacement identity, independent missing root, concurrent CAS and credential-store preservation. Never weaken assertions or silently skip a failed gate.
 
-Deploy only a reviewed package. Preserve the previous release and state. First deploy new code with the unchanged legacy policy and verify existing authentication; code-only rollback to the old runtime is available only in this phase. After managed policy activation, rollback requires a managed-policy-compatible runtime. Never restore an old policy or OAuth snapshot to make a legacy binary start. Inspect active jobs before service restart. Validate the exact narrow project on the target host. A reboot or physical volume remount must not interrupt unrelated active work. Unperformed field conditions remain unverified.
+Deploy only a reviewed package. Preserve the previous release and state. For the initial migration, deploy new code with the unchanged legacy policy and verify existing authentication; code-only rollback to the old runtime is available only in this phase. After managed policy activation, rollback requires a managed-policy-compatible runtime. Never restore an old policy or OAuth snapshot to make a legacy binary start. Inspect active jobs before service restart. Validate the exact narrow project on the target host. A reboot or physical volume remount must not interrupt unrelated active work. Unperformed field conditions remain unverified.
 
 ## External-state acceptance
 
 The private KM sprint holds the actual machine paths, versions, approval scope and deployment evidence. The public source contains no device credentials or private application data. Ongoing independent application development must be preserved and reconciled before any production data change.
+
+
+<br />
+
+## Follow-up: isolate stalled task-access observations
+
+Status: implementation and independent verification in progress on top of `ed4f4a9`.
+
+### Observed problem
+
+A deployed macOS node returned a three-second task-access timeout, while a later native process sample still found its filesystem worker in `opendir → open` more than twenty minutes later. One of four workers was occupied; three were idle. Full pool exhaustion was not observed.
+
+This is a Reach resource-isolation defect even while the underlying OS wait remains unexplained. Reporting a timeout does not cancel a running filesystem request. A repeated diagnostic must not consume the main server's remaining filesystem workers.
+
+### Smallest implementation
+
+Reuse the existing `inspectTaskAccess`, `FileService` and `WorkspacePolicy` in a fixed Node child entrypoint. Both read-only diagnostic tools share one supervisor.
+
+- Pass only a bounded, validated request over private stdin. Do not inherit credentials, Node loader options or a shell command from the MCP request.
+- Preserve the parent's validated policy revision, managed-record digest and root identity pins. A new child must not capture a replacement legacy root as a newly approved target. Reject changes during an observation.
+- Start from the runtime directory, never from the requested target. The supervisor does not resolve or open target paths.
+- Bound live children and the queue. Join identical pending observations without duplicating filesystem work. Keep each joining request's authorization check.
+- A deadline triggers termination of only the owned probe. Verify the worker and owned process-group boundary before reporting cleanup. Keep unverified cleanup visible and capacity occupied.
+- Return an unknown, unverified result when a probe cannot complete. Do not turn a timeout into a denial, an available target or completed work.
+- Include probe counts in restart-impact and close owned probes during shutdown. Do not treat a count snapshot as a maintenance lock.
+- Package and hash the supervisor, worker and protocol together. Reject missing or altered artifacts and retain compatibility with old packages that have none.
+
+This change covers read-only `taskAccess` observations. Ordinary file operations, explicit temporary write probes and synchronous policy identity observations are separate limits. It does not bypass OS permissions, repair a host filesystem or prove canonical work succeeded.
+
+### Required evidence
+
+1. An actual child waits in a native filesystem operation; repeated requests share the pending child.
+2. Another approved root and the main server's ordinary filesystem operations remain usable.
+3. The deadline terminates the owned worker; unreaped processes retain their slot and remain unverified. Include a descendant that outlives its group leader.
+4. Legacy root replacement, managed grant/revoke, policy revision change, private control paths and OAuth grant checks retain the existing boundary.
+5. Queue/capacity, strict output, unexpected exit and shutdown have bounded outcomes.
+6. Both source-tsx and compiled JavaScript execute the fixed worker. Production execution does not require tsx.
+7. Actual packaging/staging rejects omitted or modified worker artifacts.
+8. Run the relevant actual gStack design/review/test audit, independent verification and CI for the new source. Keep earlier failures and the old ed4 evidence separate.
+9. After code-only deployment with the current managed policy unchanged, verify the original MCP connection, stable identity and policy. A single controlled task-access check can verify isolation of the existing OS wait; it cannot substitute for a successful canonical operation.
+
+### References
+
+- [Node child process lifecycle](https://nodejs.org/api/child_process.html)
+- [libuv request cancellation](https://docs.libuv.org/en/v1.x/request.html)
+
+Private KM records contain the native sample, source-specific logs and remaining real-device acceptance gates.

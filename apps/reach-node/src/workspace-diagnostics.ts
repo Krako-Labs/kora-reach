@@ -8,8 +8,8 @@ import { z } from "zod";
 import type { VerifiedRequestAuth } from "./auth.js";
 import { reachCapabilityProfile, type AppConfig } from "./config.js";
 import type { McpServices } from "./mcp-server.js";
-import { boundedReadOnlyProbe } from "./read-only-probe.js";
-import { inspectTaskAccess, taskAccessSchema } from "./task-access.js";
+import { inspectIsolatedTaskAccess } from "./task-access-isolation.js";
+import { taskAccessSchema } from "./task-access.js";
 import { successResult } from "./tool-result.js";
 import { WorkspacePolicy } from "./workspace-policy.js";
 import { readPolicyHistory } from "./workspace-policy-management.js";
@@ -44,11 +44,8 @@ export function registerWorkspaceDiagnostics(server: McpServer, config: AppConfi
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async ({ taskAccess, includeHistory, historyLimit }) => {
     const observedAt = new Date().toISOString();
-    const inspect = async (item: z.infer<typeof taskAccessSchema>) =>
-      await boundedReadOnlyProbe(() => inspectTaskAccess(services.fileService, item), 3_000) ?? {
-        operation: item.operation, state: "unknown", reason: "probe_timeout_or_error",
-        policy: "not_verified", observation: "not_verified", operationVerified: false,
-      };
+    const inspect = (item: z.infer<typeof taskAccessSchema>) =>
+      inspectIsolatedTaskAccess(config, services.fileService, item, requestAuth);
     const requestedAccess = Array.isArray(taskAccess) ? await Promise.all(taskAccess.map(inspect)) :
       taskAccess ? await inspect(taskAccess) : undefined;
     let history: Record<string, unknown> | undefined;
