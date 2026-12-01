@@ -82,7 +82,9 @@ async function nativeFault(f: Fixture, phase: "scan" | "after_snapshot" | "final
     'if (TARGET === ' + JSON.stringify(f.first) + ' && (await import("node:fs")).existsSync(' + JSON.stringify(armed) + ')' +
       (phase.startsWith("final_") ? ' && (await import("node:fs")).existsSync(' + JSON.stringify(path.join(f.first, "final.txt")) + ')' : '') + ') {',
     'await (await import("node:fs/promises")).unlink(' + JSON.stringify(armed) + ');',
-    'await (await import("node:fs/promises")).writeFile(' + JSON.stringify(ready) + ', JSON.stringify({ pid: process.pid, entries: ENTRIES }));',
+    // Existence must mean a complete JSON payload, including on slower CI filesystems.
+    'await (await import("node:fs/promises")).writeFile(' + JSON.stringify(ready + ".tmp") + ', JSON.stringify({ pid: process.pid, entries: ENTRIES }));',
+    'await (await import("node:fs/promises")).rename(' + JSON.stringify(ready + ".tmp") + ', ' + JSON.stringify(ready) + ');',
     'const blocked = await (await import("node:fs/promises")).open(' + JSON.stringify(fifo) + ', "r");',
     'await blocked.close();',
     '}',
