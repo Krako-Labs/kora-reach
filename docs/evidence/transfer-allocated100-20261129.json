@@ -1,0 +1,184 @@
+{
+  "test": "Allocated 100 GB folder, sender to a private guest over SSH with an independent restore",
+  "result": "passed",
+  "largeRunCommit": "dbd5aa8303f226ba6dbb9e2a7009b177fe975a64",
+  "receivingEnvironment": "separate Ubuntu 24.04 ARM64 guest on same physical host, ext4, zero host filesystem mounts, 1 vCPU, 2 GiB RAM, virtual disk 300 GiB",
+  "sourceFilesystem": "macOS APFS on a development SSD",
+  "payload": {
+    "files": 10,
+    "logicalBytes": 100000000000,
+    "allocatedSourceBytes": 100134813696,
+    "allocatedRestoredBytes": 100000071680,
+    "sourceCompressionCheck": {
+      "method": "First 4 MiB of first source file, Python zlib level 6",
+      "inputBytes": 4194304,
+      "compressedBytes": 4195590
+    }
+  },
+  "method": {
+    "generation": "For each of ten files, draw a fresh 32-byte key and 16-byte initial counter from the operating-system random source. Encrypt a zero stream using OpenSSL AES-256-CTR. Write and fsync exactly 10,000,000,000 bytes per file. Keys and counters are ephemeral, so repeating this method produces a different payload.",
+    "independentSourceRead": "After every file closed, reopen each source in filename order and read it fully. Python hashlib computes SHA-256 per file and for the concatenated byte stream. Record st_blocks multiplied by 512 for allocation. This independent source read completed before starting the product copy.",
+    "commands": [
+      "kora transfer copy SOURCE PRIVATE_LOCAL_JOB",
+      "kora transfer send PRIVATE_LOCAL_JOB --to PEER --receiver PRIVATE_GUEST_JOB --ssh-config FIXTURE_CONFIG --known-hosts FIXTURE_PIN",
+      "kora transfer restore PRIVATE_GUEST_JOB NEW_PRIVATE_RESTORE --expect-sha256 SOURCE_INVENTORY"
+    ],
+    "sshPin": "Match an ED25519 public host fingerprint observed on the guest's virtual serial console against the SSH endpoint. Configure StrictHostKeyChecking with that key and disable SSH compression.",
+    "transportObservation": "The product captures LC_ALL=C rsync --stats output from rsync daemon-over-SSH. Total bytes sent and received are rsync protocol counters. Literal bytes include the manifest. Matched bytes report receiver-side reuse. SSH encryption framing and IP overhead were not measured.",
+    "independentRestoreRead": "After the product verified its new private restore, require ten regular files on ext4 with different inodes from the received job. Read each restored file with GNU sha256sum -b and compare to its independent source digest. Concatenate all ten sorted files with cat and read the entire stream through GNU sha256sum -b a second time.",
+    "configuredCeilingsKiBps": {
+      "hostCopy": 184320,
+      "sshSend": 98304,
+      "guestRestore": 184320
+    }
+  },
+  "measurements": {
+    "generationAndIndependentSourceReadSeconds": 600.19,
+    "productCopyToEndIndependentReadbackSeconds": 3538.0,
+    "stages": {
+      "copy": {
+        "startUtc": "2026-11-29T14:42:47+00:00",
+        "endUtc": "2026-11-29T14:56:57+00:00",
+        "seconds": 849.58
+      },
+      "send": {
+        "startUtc": "2026-11-29T14:56:57+00:00",
+        "endUtc": "2026-11-29T15:23:36+00:00",
+        "seconds": 1599.51
+      },
+      "restore": {
+        "startUtc": "2026-11-29T15:23:36+00:00",
+        "endUtc": "2026-11-29T15:38:50+00:00",
+        "seconds": 913.98
+      },
+      "read_restored_with_gnu_sha256": {
+        "startUtc": "2026-11-29T15:38:50+00:00",
+        "endUtc": "2026-11-29T15:41:45+00:00",
+        "seconds": 174.87
+      }
+    },
+    "attempts": 1,
+    "rsync": {
+      "literalBytes": 100000001622,
+      "matchedBytes": 0,
+      "rsyncBytesSent": 100024161739,
+      "rsyncBytesReceived": 240
+    },
+    "productInventorySha256": "e9abf8467003e761bffe0d51527394b81a12d105d14be811e781be767f067368",
+    "sourceConcatenatedSha256": "307ec580aca0ddfcb2b0127754c9ed6eabe7056197cc2aa4bd0692f51fdf663a",
+    "restoredConcatenatedSha256": "307ec580aca0ddfcb2b0127754c9ed6eabe7056197cc2aa4bd0692f51fdf663a",
+    "distinctInodesFromReceiver": true,
+    "sourceAndRestoredFiles": [
+      {
+        "name": "part-00.bin",
+        "bytes": 10000000000,
+        "sha256": "7ce03eda5d5a8b9a63c26f677f40eda746c2ebedbb72aaf2255fe1b3b69eabd2"
+      },
+      {
+        "name": "part-01.bin",
+        "bytes": 10000000000,
+        "sha256": "1a1cb541a198e9b3b1e2e67d9cec03599ccadc352ee4285421ab05fffe060aeb"
+      },
+      {
+        "name": "part-02.bin",
+        "bytes": 10000000000,
+        "sha256": "2f0c3c16c40d5ded1b912689d4e132d5f9673a1245b6b5190d98637db3e7fa39"
+      },
+      {
+        "name": "part-03.bin",
+        "bytes": 10000000000,
+        "sha256": "cdaa9201c5d7aa5d8295247554e08cc4fb62e5dd9ed551cbc4786ce9008089d6"
+      },
+      {
+        "name": "part-04.bin",
+        "bytes": 10000000000,
+        "sha256": "af44ab0e2919ba73e9fc9427d945d0fedcade36121c33fa2e3e3240a7ad4a950"
+      },
+      {
+        "name": "part-05.bin",
+        "bytes": 10000000000,
+        "sha256": "2e8ec45d53164ac7e13bb1c1830731d55a14b770bf7403ae55e020c343dd2a9f"
+      },
+      {
+        "name": "part-06.bin",
+        "bytes": 10000000000,
+        "sha256": "8600028ed9d346e7b8385c257e69c3afce11bccbfa69adacaa5357a1bb25fba9"
+      },
+      {
+        "name": "part-07.bin",
+        "bytes": 10000000000,
+        "sha256": "3cae47423a8dec38d3936daa1005779b4219b175827f4005f8810d6eeee1a78c"
+      },
+      {
+        "name": "part-08.bin",
+        "bytes": 10000000000,
+        "sha256": "22bb5fc5878b562282c17ca337f9d2114dfe9e74589d5997c8613791e591cde5"
+      },
+      {
+        "name": "part-09.bin",
+        "bytes": 10000000000,
+        "sha256": "634a79976f64337f214f49dcb8fc9b23ccc715bf75380e5536f8a7161e976e05"
+      }
+    ]
+  },
+  "followUpCandidate": {
+    "candidateCommit": "02a0ba6766fd846f702651a344332db6722a45cf",
+    "original100GbCandidate": "dbd5aa8303f226ba6dbb9e2a7009b177fe975a64",
+    "finalCandidateLargeJobOperation": "kora transfer verify against the preexisting 100GB recovered private folder with --expect-sha256 pinned to source inventory",
+    "logicalBytes": 100000000000,
+    "inventorySha256": "e9abf8467003e761bffe0d51527394b81a12d105d14be811e781be767f067368",
+    "stages": {
+      "final-verify-100gb": {
+        "startUtc": "2026-11-29T15:41:50+00:00",
+        "endUtc": "2026-11-29T15:43:09+00:00",
+        "seconds": 78.89
+      },
+      "final-fresh-copy": {
+        "startUtc": "2026-11-29T15:43:09+00:00",
+        "endUtc": "2026-11-29T15:43:10+00:00",
+        "seconds": 0.93
+      },
+      "final-fresh-send": {
+        "startUtc": "2026-11-29T15:43:10+00:00",
+        "endUtc": "2026-11-29T15:43:11+00:00",
+        "seconds": 1.06
+      },
+      "final-repeat-send": {
+        "startUtc": "2026-11-29T15:43:11+00:00",
+        "endUtc": "2026-11-29T15:43:12+00:00",
+        "seconds": 0.63
+      },
+      "final-fresh-restore": {
+        "startUtc": "2026-11-29T15:43:12+00:00",
+        "endUtc": "2026-11-29T15:43:12+00:00",
+        "seconds": 0.28
+      }
+    },
+    "freshSmallTransfer": {
+      "bytes": 2097152,
+      "inventorySha256": "825083c214e075822d316b3df3cc6e0b2a4dc919a7e1bbff6f0e8b3a827dcef3",
+      "precomputedSourceFileSha256": "9addf3e68b4650ba9d0c96bce1e86169c80aa9b596157a6ee2576d116b01b255",
+      "detachedRestoredFileSha256": "9addf3e68b4650ba9d0c96bce1e86169c80aa9b596157a6ee2576d116b01b255",
+      "rsyncBytesSent": 2098049,
+      "repeatSend": {
+        "sameReceiverJobId": true,
+        "returnedVerifiedExistingJob": true,
+        "dataTransportCounters": {}
+      }
+    },
+    "result": "passed",
+    "finishedUtc": "2026-11-29T15:43:12+00:00"
+  },
+  "scope": "Both operating systems used the same physical host and SSD. This tests allocated payload transfer, content verification, and restoration through virtual SSH. WAN speed, machine-to-machine links, disk images and live system migration were outside this run.",
+  "fixtureCleanup": {
+    "fixtureAllocatedBytesBefore": 402432471040,
+    "retainedFixtureBytesAtSampling": 151552,
+    "fixtureBytesReclaimed": 402432319488,
+    "fixtureAccounting": "macOS du -sk within the unique experiment directory (KiB multiplied by 1024); the post-cleanup reading precedes writing this cleanup receipt.",
+    "ownedGuestStoppedThenDeleted": true,
+    "ownedGuestDirectoryAbsent": true,
+    "sourceAndJobCopiesDeleted": true,
+    "retained": "compact raw CLI receipts, independent hash results, fixture scripts and logs",
+    "existingGuestsRemainedAtRecordedBaseline": true
+  }
+}

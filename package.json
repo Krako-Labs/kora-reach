@@ -13,6 +13,9 @@
   "files": [
     "bin",
     "src",
+    "scripts/transfer-folders.py",
+    "scripts/transfer-peer.py",
+    "docs/FOLDER_TRANSFERS.md",
     "README.md",
     "LICENSE",
     "NOTICE"
