@@ -317,6 +317,7 @@ export async function startHttpServer(
       executionSandboxed: false,
       // Runtime effective policy, never infer it from the disk file alone.
       accessDiagnosticsVersion: 1,
+      workspacePolicyDiagnosticsVersion: 1,
       elevatedExecutionRisk: (services.fileService.policy?.restricted ?? false) &&
         (services.fileService.policy?.allowExecution ?? false),
       oauthEnabled: config.oauthEnabled,

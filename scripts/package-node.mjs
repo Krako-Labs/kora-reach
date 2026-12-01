@@ -25,6 +25,8 @@ try {
   // Explicit public-file allowlist: never copy a whole worktree or local runtime state.
   for (const relative of ["bin","src","package.json","LICENSE","NOTICE","README.md",
     "docs/CHATGPT_FIRST_MCP.md","docs/VERIFIED_CONTROL_QC.md",
+    "scripts/workspace-policy.mjs","scripts/access-doctor.mjs","docs/WORKSPACE_AUTHORIZATION.md",
+    "scripts/transfer-folders.py","scripts/transfer-peer.py","docs/FOLDER_TRANSFERS.md",
     "apps/reach-node/package.json","apps/reach-node/package-lock.json","apps/reach-node/dist/src"]) {
     const dest = path.join(staged,relative);
     await mkdir(path.dirname(dest),{recursive:true});

@@ -1,9 +1,14 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, execFile, type ChildProcess } from "node:child_process";
+import { withGoalWriter } from "../goal-checkpoint-writer.js";
+import { DEFAULT_MANAGED_BROWSER_PROFILE as PROFILE, MANAGED_BROWSER_ENDPOINT_NAME as MANAGED_ENDPOINT } from "../managed-browser-paths.js";
 import { observeGoalPage, reconcileGoalPage } from "./goal-page.js";
 import type { GoalBrowserAction } from "../goal-browser-recovery.js";
 import { FileEvidence } from "../file-evidence.js";
-import { randomUUID } from "node:crypto";
-import { access, open, link, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { promisify } from "node:util";
+import { z } from "zod";
+import { access, open, link, rm, lstat, mkdir, realpath } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -21,7 +26,6 @@ type AriaRole = Parameters<Page["getByRole"]>[0];
 interface RefState { generation: number; documentToken: string; selectors: Map<string, RefRecipe>; }
 interface PendingDialog { type: string; message: string; accept: (text?: string) => Promise<void>; dismiss: () => Promise<void>; }
 
-const PROFILE = path.join(os.homedir(), "Library", "Application Support", "KoraReach", "ChromeProfile");
 const CHROME_CANDIDATES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
@@ -58,11 +62,151 @@ function timeoutError(error: unknown, navigation = false): never {
   throw error;
 }
 
+const managedEndpointSchema = z.strictObject({
+  version: z.literal(1),
+  pid: z.number().int().min(2),
+  port: z.number().int().min(1025).max(65535),
+  uid: z.number().int().nonnegative(),
+  profile: z.string().min(1).max(4096),
+  profileDevice: z.number().int().nonnegative(),
+  profileInode: z.number().int().nonnegative(),
+  executable: z.string().min(1).max(4096),
+  startedAt: z.string().min(1).max(80),
+  commandSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  browserId: z.string().regex(/^[a-f0-9-]{36}$/i),
+});
+type ManagedEndpoint = z.infer<typeof managedEndpointSchema>;
+const runReadOnly = promisify(execFile);
+const managedSessionError = () => new ControlError(
+  "CDP_UNAVAILABLE", "The saved managed browser identity could not be verified",
+);
+const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+const chromeArguments = (profile: string, port: number) => [
+  `--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1",
+  `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "about:blank",
+];
+
+async function profileIdentity(directory: string, create = false) {
+  if (create) await mkdir(directory, { recursive: true, mode: 0o700 });
+  const info = await lstat(directory);
+  if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.geteuid?.() || (info.mode & 0o022)) {
+    throw managedSessionError();
+  }
+  return { profile: await realpath(directory), profileDevice: info.dev, profileInode: info.ino };
+}
+
+async function readManagedEndpoint(directory: string): Promise<ManagedEndpoint | undefined> {
+  const file = path.join(directory, MANAGED_ENDPOINT);
+  let handle;
+  try {
+    const profile = await profileIdentity(directory);
+    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.uid !== process.geteuid?.() ||
+        (info.mode & 0o077) || info.size > 16_384) throw managedSessionError();
+    const record = managedEndpointSchema.parse(JSON.parse(await handle.readFile("utf8")));
+    if (record.profile !== profile.profile || record.profileDevice !== profile.profileDevice ||
+        record.profileInode !== profile.profileInode || record.uid !== process.geteuid?.() ||
+        !CHROME_CANDIDATES.includes(record.executable) || record.commandSha256 !==
+          digest([record.executable, ...chromeArguments(record.profile, record.port)].join(" "))) throw managedSessionError();
+    const current = await lstat(file);
+    if (current.dev !== info.dev || current.ino !== info.ino || current.size !== info.size ||
+        current.mtimeMs !== info.mtimeMs || current.ctimeMs !== info.ctimeMs) throw managedSessionError();
+    return record;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw managedSessionError();
+  } finally { await handle?.close(); }
+}
+
+async function syncProfile(directory: string): Promise<void> {
+  const handle = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function publishManagedEndpoint(directory: string, record: ManagedEndpoint): Promise<void> {
+  const temporary = path.join(directory, ".kora-endpoint-" + randomUUID());
+  const handle = await open(temporary, "wx", 0o600);
+  try {
+    await handle.writeFile(JSON.stringify(record) + "\n");
+    await handle.sync();
+    // Exclusive publication cannot overwrite another node's browser record.
+    await link(temporary, path.join(directory, MANAGED_ENDPOINT));
+  } finally { await handle.close(); await rm(temporary, { force: true }); }
+  await syncProfile(directory);
+}
+
+async function removeManagedEndpoint(directory: string, expected: ManagedEndpoint): Promise<void> {
+  const current = await readManagedEndpoint(directory);
+  if (!current) return;
+  if (JSON.stringify(current) !== JSON.stringify(managedEndpointSchema.parse(expected))) throw managedSessionError();
+  await rm(path.join(directory, MANAGED_ENDPOINT));
+  await syncProfile(directory);
+}
+
+function processAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw managedSessionError();
+  }
+}
+
+async function managedProcess(identity: Pick<ManagedEndpoint, "pid" | "port" | "profile" | "executable">) {
+  if (!CHROME_CANDIDATES.includes(identity.executable)) throw managedSessionError();
+  const options = { encoding: "utf8" as const, timeout: 2000, maxBuffer: 32_768,
+    env: { ...process.env, LC_ALL: "C" } };
+  const [metadata, executable, command, sockets] = await Promise.all([
+    runReadOnly("/bin/ps", ["-p", String(identity.pid), "-o", "uid=", "-o", "lstart="], options),
+    runReadOnly("/bin/ps", ["-p", String(identity.pid), "-o", "comm="], options),
+    runReadOnly("/bin/ps", ["-ww", "-p", String(identity.pid), "-o", "command="], options),
+    // Inspect only the recorded PID and port. Never discover other browsers.
+    runReadOnly("/usr/sbin/lsof", ["-nP", "-a", "-p", String(identity.pid),
+      "-iTCP:" + identity.port, "-sTCP:LISTEN", "-Fn"], options),
+  ]);
+  const fields = /^(\d+)\s+([^\r\n]+)$/.exec(metadata.stdout.trim());
+  const expected = [identity.executable, ...chromeArguments(identity.profile, identity.port)].join(" ");
+  if (!fields || Number(fields[1]) !== process.geteuid?.() || executable.stdout.trim() !== identity.executable ||
+      command.stdout.trim() !== expected ||
+      !sockets.stdout.split("\n").includes("n127.0.0.1:" + identity.port)) throw managedSessionError();
+  return { uid: Number(fields[1]), startedAt: fields[2]!, commandSha256: digest(expected) };
+}
+
+async function managedDebugger(port: number): Promise<{ browserId: string; socket: string }> {
+  const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+    redirect: "error", signal: AbortSignal.timeout(1500),
+  });
+  if (!response.ok) throw managedSessionError();
+  const text = await response.text();
+  if (text.length > 16_384) throw managedSessionError();
+  const data = JSON.parse(text) as { webSocketDebuggerUrl?: string };
+  const socket = new URL(data.webSocketDebuggerUrl ?? "");
+  const match = /^\/devtools\/browser\/([a-f0-9-]{36})$/i.exec(socket.pathname);
+  if (!match || socket.protocol !== "ws:" || socket.hostname !== "127.0.0.1" ||
+      socket.port !== String(port) || socket.username || socket.password || socket.search || socket.hash) {
+    throw managedSessionError();
+  }
+  return { browserId: match[1]!, socket: socket.href };
+}
+
+async function verifyManagedEndpoint(directory: string, record: ManagedEndpoint): Promise<string> {
+  const profile = await profileIdentity(directory);
+  if (record.profile !== profile.profile || record.profileDevice !== profile.profileDevice ||
+      record.profileInode !== profile.profileInode) throw managedSessionError();
+  const observed = await managedProcess(record);
+  if (record.uid !== observed.uid || record.startedAt !== observed.startedAt ||
+      record.commandSha256 !== observed.commandSha256) throw managedSessionError();
+  const endpoint = await managedDebugger(record.port);
+  if (endpoint.browserId !== record.browserId) throw managedSessionError();
+  return endpoint.socket;
+}
+
 export class PlaywrightBrowserAdapter implements BrowserPort {
   readonly profileDirectory: string;
   #browser?: Browser;
   #child?: ChildProcess;
   #port?: number;
+  #managed?: ManagedEndpoint;
   #starting?: Promise<BrowserStatus>;
   #tabs = new Map<string, Page>();
   #pageIds = new WeakMap<Page, string>();
@@ -78,40 +222,87 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
     }
   }
 
-  managedPid(): number | undefined { return this.#child?.pid; }
+  managedPid(): number | undefined { return this.#child?.pid ?? this.#managed?.pid; }
 
   async start(): Promise<BrowserStatus> {
     if (this.#browser?.isConnected()) return this.status();
-    if (this.#child && this.#port) { await this.#ensureConnected(); return this.status(); }
-    if (this.#starting) return this.#starting;
-    this.#starting = this.#start().finally(() => { this.#starting = undefined; });
+    if (this.attachPort !== undefined) return this.#attachExisting();
+    this.#starting ??= this.#start().finally(() => { this.#starting = undefined; });
     return this.#starting;
   }
 
-  async #start(): Promise<BrowserStatus> {
-    const executable = await chromeExecutable();
-    this.#port = await loopbackPort();
-    this.#child = spawn(executable, [
-      `--remote-debugging-port=${this.#port}`,
-      "--remote-debugging-address=127.0.0.1",
-      `--user-data-dir=${this.profileDirectory}`,
-      "--no-first-run", "--no-default-browser-check", "about:blank",
-    ], { stdio: "ignore", detached: false });
-    this.#child.once("exit", () => { this.#child = undefined; void this.#disconnect(); });
-    // A fresh Chrome profile can initialize slowly on loaded macOS machines.
-    // This is a bounded startup wait, not a retry of a user-visible side effect.
-    const deadline = Date.now() + 30_000;
-    let lastError: unknown;
-    while (Date.now() < deadline) {
-      try {
-        this.#browser = await chromium.connectOverCDP(`http://127.0.0.1:${this.#port}`, { timeout: 2_000 });
-        this.#browser.on("disconnected", () => void this.#disconnect());
-        this.#rebuildTabs();
-        return this.status();
-      } catch (error) { lastError = error; await new Promise(resolve => setTimeout(resolve, 100)); }
+  async #connectManaged(record: ManagedEndpoint): Promise<void> {
+    const socket = await verifyManagedEndpoint(this.profileDirectory, record);
+    const browser = await chromium.connectOverCDP(socket, { timeout: 2000 });
+    try {
+      await verifyManagedEndpoint(this.profileDirectory, record);
+    } catch (error) {
+      await browser.close().catch(() => undefined);
+      throw error;
     }
-    this.#child?.kill("SIGTERM");
-    throw new ControlError("CDP_UNAVAILABLE", `Managed Chrome did not become ready within 30 seconds: ${lastError instanceof Error ? lastError.message : "unknown error"}`);
+    this.#managed = record;
+    this.#port = record.port;
+    this.#browser = browser;
+    browser.on("disconnected", () => { if (this.#browser === browser) void this.#disconnect(); });
+    this.#rebuildTabs();
+  }
+
+  async #recoverManaged(allowStoppedCleanup = false): Promise<boolean> {
+    const record = await readManagedEndpoint(this.profileDirectory);
+    if (!record) return false;
+    if (!processAlive(record.pid)) {
+      if (allowStoppedCleanup) await removeManagedEndpoint(this.profileDirectory, record);
+      return false;
+    }
+    await this.#connectManaged(record);
+    return true;
+  }
+
+  async #start(): Promise<BrowserStatus> {
+    if (await this.#recoverManaged()) return this.status();
+    const profile = await profileIdentity(this.profileDirectory, true);
+    return withGoalWriter(this.profileDirectory, async () => {
+    let child: ChildProcess | undefined;
+    try {
+      if (await this.#recoverManaged(true)) return this.status();
+      const executable = await chromeExecutable();
+      const port = await loopbackPort();
+      child = spawn(executable, chromeArguments(profile.profile, port), { stdio: "ignore", detached: false });
+      this.#child = child;
+      this.#port = port;
+      const ownedChild = child;
+      child.once("exit", () => {
+        if (this.#child !== ownedChild) return;
+        this.#child = undefined;
+        const record = this.#managed;
+        this.#managed = undefined;
+        if (record && record.pid === ownedChild.pid) void removeManagedEndpoint(this.profileDirectory, record).catch(() => {});
+        void this.#disconnect();
+      });
+      const deadline = Date.now() + 30_000;
+      let record: ManagedEndpoint | undefined;
+      while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+        try {
+          if (!child.pid) throw managedSessionError();
+          const identity = { pid: child.pid, port, executable, ...profile };
+          const process = await managedProcess(identity);
+          const endpoint = await managedDebugger(port);
+          record = { version: 1, ...identity, ...process, browserId: endpoint.browserId };
+          await this.#connectManaged(record);
+          break;
+        } catch { await new Promise(resolve => setTimeout(resolve, 100)); }
+      }
+      if (!record || !this.#browser?.isConnected()) throw managedSessionError();
+      await publishManagedEndpoint(this.profileDirectory, record);
+      return this.status();
+    } catch (error) {
+      child?.kill("SIGTERM");
+      await this.#browser?.close().catch(() => undefined);
+      this.#managed = undefined;
+      await this.#disconnect();
+      throw error instanceof ControlError ? error : managedSessionError();
+    }
+    }).catch(() => { throw managedSessionError(); });
   }
 
   async #disconnect(): Promise<void> { this.#browser = undefined; this.#tabs.clear(); this.#refs.clear(); this.#dialogs.clear(); }
@@ -151,14 +342,12 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
       if (!this.#browser) throw new ControlError("CDP_UNAVAILABLE", "Existing Chrome attachment failed");
       return this.#browser;
     }
-    if (this.#child && this.#port) {
-      try {
-        this.#browser = await chromium.connectOverCDP(`http://127.0.0.1:${this.#port}`, { timeout: 1500 });
-        this.#browser.on("disconnected", () => void this.#disconnect());
-        this.#rebuildTabs();
-        return this.#browser;
-      } catch { /* report below */ }
-    }
+    try {
+      this.#starting ??= this.#recoverManaged().then(() => this.status())
+        .finally(() => { this.#starting = undefined; });
+      await this.#starting;
+      if (this.#browser?.isConnected()) return this.#browser;
+    } catch { throw managedSessionError(); }
     throw new ControlError("BROWSER_NOT_RUNNING", "Managed Chrome is not running");
   }
 
@@ -171,23 +360,33 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
 
   async status(): Promise<BrowserStatus> {
     const connected = Boolean(this.#browser?.isConnected());
-    return { running: Boolean(this.#child) || connected, connected, managed: Boolean(this.#child), profileDirectory: this.profileDirectory, tabs: connected ? this.#tabs.size : 0 };
+    const managed = Boolean(this.#child || this.#managed);
+    return { running: managed || connected, connected, managed, profileDirectory: this.profileDirectory, tabs: connected ? this.#tabs.size : 0 };
   }
 
   async stop(terminateManagedBrowser: boolean): Promise<BrowserStatus> {
-    const child = this.#child;
-    if (terminateManagedBrowser && this.#browser?.isConnected()) await this.#browser.close().catch(() => undefined);
-    if (terminateManagedBrowser && this.#child) { this.#child.kill("SIGTERM"); this.#child = undefined; }
+    const record = this.#managed ?? (terminateManagedBrowser && this.attachPort === undefined
+      ? await readManagedEndpoint(this.profileDirectory) : undefined);
+    if (terminateManagedBrowser && record) {
+      const current = await readManagedEndpoint(this.profileDirectory);
+      if (current && JSON.stringify(current) !== JSON.stringify(managedEndpointSchema.parse(record))) throw managedSessionError();
+      await verifyManagedEndpoint(this.profileDirectory, record);
+      process.kill(record.pid, "SIGTERM");
+      for (let attempt = 0; attempt < 30 && processAlive(record.pid); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (processAlive(record.pid)) throw managedSessionError();
+      await removeManagedEndpoint(this.profileDirectory, record);
+      this.#managed = undefined;
+      this.#child = undefined;
+    }
+    // Closing a connectOverCDP transport preserves the browser process and its tabs.
+    await this.#browser?.close().catch(() => undefined);
     await this.#disconnect();
-    if (terminateManagedBrowser && child?.exitCode === null) await Promise.race([new Promise<void>(resolve => child.once("exit", () => resolve())), new Promise<void>(resolve => setTimeout(resolve, 2000))]);
     return this.status();
   }
 
-  async close(): Promise<void> {
-    // For connectOverCDP, Playwright closes the client transport on this call.
-    if (this.attachPort) await this.#browser?.close();
-    await this.stop(false);
-  }
+  async close(): Promise<void> { await this.stop(false); }
 
   async listTabs(): Promise<BrowserTab[]> {
     const connected = await this.#ensureConnected();

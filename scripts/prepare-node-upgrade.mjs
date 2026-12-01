@@ -57,9 +57,27 @@ async function inventory(root, allowDependencies=false) {
   return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
 }
 const allowed=["BUILD.json","apps/reach-node/package.json","apps/reach-node/package-lock.json"];
+const managementSupport=["scripts/workspace-policy.mjs","docs/WORKSPACE_AUTHORIZATION.md"];
+async function payloadFiles(root) {
+  const support=[];
+  for(const name of managementSupport) {
+    try {
+      // Check the parent before reading: a source or staged scripts/docs alias
+      // must not redirect owner-management code outside the selected release.
+      await ordinary(path.dirname(path.join(root,name)),"directory");
+      await ordinary(path.join(root,name),"file");
+      support.push(name);
+    } catch(error) {if(error.code!=="ENOENT") throw error;}
+  }
+  // Older candidates have neither file. New candidates ship the fixed pair;
+  // no other repository scripts or documents are copied implicitly.
+  if(support.length!==0 && support.length!==managementSupport.length)
+    throw Error("Management support files must be present together");
+  return [...allowed,...support];
+}
 async function digest(root,distHash) {
   const filePairs=[];
-  for(const name of allowed) filePairs.push([name,createHash("sha256").update(await readFile(path.join(root,name))).digest("hex")]);
+  for(const name of await payloadFiles(root)) filePairs.push([name,createHash("sha256").update(await readFile(path.join(root,name))).digest("hex")]);
   return createHash("sha256").update(JSON.stringify({filePairs,distHash})).digest("hex");
 }
 async function main() {
@@ -109,7 +127,7 @@ async function main() {
   } catch(error) {if(error.code!=="ENOENT") throw error;}
   const pending=await mkdtemp(path.join(releases,".pending-"));
   try {
-    for(const name of allowed) {const dest=path.join(pending,name);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(candidate,name),dest,{force:false,errorOnExist:true});}
+    for(const name of await payloadFiles(candidate)) {const dest=path.join(pending,name);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(candidate,name),dest,{force:false,errorOnExist:true});}
     const copiedDist=path.join(pending,"apps/reach-node/dist");
     await cp(sourceDist,copiedDist,{recursive:true,force:false,errorOnExist:true});
     if(await digest(pending,await inventory(copiedDist))!==payloadDigest) throw Error("Candidate changed while being staged");

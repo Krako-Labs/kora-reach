@@ -30,10 +30,11 @@ export async function stopHost(child: ChildProcess, signal: NodeJS.Signals): Pro
 
 export async function launchHost(root: string, options: {
   executable?: string; args?: string[]; timeoutMs?: number;
+  port?: number; token?: string; environment?: Record<string, string>;
 } = {}) {
-  const port = await freePort();
+  const port = options.port ?? await freePort();
   const base = "http://127.0.0.1:" + port;
-  const token = randomUUID();
+  const token = options.token ?? randomUUID();
   const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
   const started = performance.now();
   const child = spawn(options.executable ?? process.execPath, options.args ?? [
@@ -42,12 +43,13 @@ export async function launchHost(root: string, options: {
     env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, MCP_DEFAULT_SHELL: "/bin/bash", MCP_HOST: "127.0.0.1", MCP_PORT: String(port),
       MCP_AUTH_TOKEN: token, MCP_ALLOW_NO_AUTH: "false", MCP_OAUTH_ENABLED: "false",
       MCP_DEFAULT_CWD: root, KRAKO_REACH_STATE_DIR: path.join(root, "state"),
-      KRAKO_REACH_CONSOLE_ENABLED: "true" },
+      KRAKO_REACH_CONSOLE_ENABLED: "true", ...options.environment },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "", stderr = "", spawnError: string | undefined;
   let stdoutBytes = 0, stderrBytes = 0, lastProbe = "not attempted", closed = false;
-  const redact = (value: string) => value.replaceAll(token, "[fixture credential]");
+  const redact = (value: string) => [token, options.environment?.MCP_OAUTH_APPROVAL_KEY].filter((item): item is string => Boolean(item))
+    .reduce((safe, secret) => safe.replaceAll(secret, "[fixture credential]"), value);
   child.stdout!.on("data", (chunk: Buffer) => {
     stdoutBytes += chunk.length; stdout = (stdout + chunk.toString("utf8")).slice(-LIMIT);
   });

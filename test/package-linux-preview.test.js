@@ -38,6 +38,8 @@ async function fixture() {
     "scripts/tailscale-status.mjs": "// fixture private recovery check\n",
     "scripts/doctor-linux.mjs": "// fixture read-only doctor\n",
     "scripts/access-doctor.mjs": "// fixture access doctor\n",
+    "scripts/workspace-policy.mjs": "// fixture owner policy manager\n",
+    "docs/WORKSPACE_AUTHORIZATION.md": "# Workspace authorization\n",
     "scripts/package-linux-preview.mjs": "// fixture packaging source\n",
     "docs/LINUX_SETUP.md": "# Linux setup\n",
     "docs/CHATGPT_FIRST_MCP.md": "# Authenticated MCP\n",
@@ -68,6 +70,8 @@ test("server package needs no mail helper and includes both Linux diagnostics", 
     assert.ok(before.runtimeSource.includes("scripts/doctor-linux.mjs"));
     assert.ok(before.built.files.some(file => file.path === "apps/reach-node/dist/src/staged-file.py"));
     assert.ok(before.runtimeSource.includes("scripts/access-doctor.mjs"));
+    assert.ok(before.runtimeSource.includes("scripts/workspace-policy.mjs"));
+    assert.ok(before.runtimeSource.includes("docs/WORKSPACE_AUTHORIZATION.md"));
     assert.ok(before.source.files.some(file => file.path === "apps/reach-node/scripts/build-server.mjs"));
     assert.equal(before.runtimeSource.some(name => name.startsWith("apps/reach-mail/")), false);
     assert.equal(before.runtimeSource.includes("docs/NAS_MAIL_INTEGRATION.md"), false);

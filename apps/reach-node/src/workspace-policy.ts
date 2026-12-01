@@ -1,17 +1,23 @@
-import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { realpathSync, lstatSync, statSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { AppConfig } from "./config.js";
+import { DEFAULT_MANAGED_BROWSER_PROFILE, MANAGED_BROWSER_ENDPOINT_NAME } from "./managed-browser-paths.js";
+import {
+  captureRootIdentity, describeRootIdentities, inspectRootIdentity, policyHistoryDirectory, policyRecordDigest, policyRevision,
+  readBoundedPolicyFile, readManagedPolicyHead, readManagedPolicyRecord, readPendingPolicyTransition,
+  readOwnerFile, unavailableRootIdentity, workspacePolicySchema, type WorkspacePolicyDocument, type WorkspaceRootIdentity,
+} from "./workspace-policy-storage.js";
 
 export type WorkspaceAccessMode = "legacy-unrestricted" | "restricted" | "full";
-
+export type WorkspaceScopeReason = "outside_workspace" | "execution_disabled" | "root_unavailable" |
+  "root_identity_changed" | "root_identity_unverified" | "control_state" | "root_mutation";
 export const executionScopeSchema = z.enum(["host_account", "workspace_only"])
   .describe("host_account uses the operator-enabled service account. workspace_only requires OS isolation and is refused by this runtime.");
 export type ExecutionScope = z.infer<typeof executionScopeSchema>;
 
 export class PolicyDenied extends Error {
-  constructor(readonly code = "WORKSPACE_DENIED", message = "Operation denied by local workspace policy", readonly scopeReason?: "outside_workspace") {
+  constructor(readonly code = "WORKSPACE_DENIED", message = "Operation denied by local workspace policy", readonly scopeReason?: WorkspaceScopeReason) {
     super(message);
     this.name = "PolicyDenied";
   }
@@ -23,129 +29,180 @@ export function admitHostExecution(policy?: WorkspacePolicy, required: Execution
   }
 }
 export const hostExecutionTools = new Set(["exec_command", "run_script", "write_stdin", "kora_local_task", "reach_job_start"]);
-
 export function canReadExecutionDetails(policy: WorkspacePolicy | undefined, cwd: string): boolean {
   if (!policy) return true;
   if (!policy.allowExecution) return false;
   try { policy.path(cwd); return true; } catch { return false; }
 }
-
 export function within(root: string, target: string): boolean {
   const relative = path.relative(root, target);
   return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
 }
-
 function canonicalTarget(target: string): string {
   try { return realpathSync(target); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new PolicyDenied();
-    // A dangling symlink is not a new destination.
     try { lstatSync(target); throw new PolicyDenied(); }
-    catch (leafError) {
-      if ((leafError as NodeJS.ErrnoException).code !== "ENOENT") throw new PolicyDenied();
-    }
+    catch (leafError) { if ((leafError as NodeJS.ErrnoException).code !== "ENOENT") throw new PolicyDenied(); }
     const parent = path.dirname(target);
     if (parent === target) throw new PolicyDenied();
     return path.join(canonicalTarget(parent), path.basename(target));
   }
 }
 
-const rootsSchema = z.array(z.string().min(1).refine(value => path.isAbsolute(value))).min(1).max(32);
-const policySchema = z.union([
-  // M5 compatibility. Version 1 always means restricted workspace admission.
-  z.object({ version: z.literal(1), roots: rootsSchema, allowExecution: z.boolean() }).strict(),
-  z.object({
-    version: z.literal(2),
-    mode: z.literal("restricted"),
-    roots: rootsSchema,
-    allowExecution: z.boolean(),
-  }).strict(),
-  // Explicit Full Computer Access. Shell and file operations retain the service account's OS permissions.
-  z.object({ version: z.literal(2), mode: z.literal("full") }).strict(),
-]);
+interface PolicySnapshot {
+  schemaVersion: number;
+  mode: "restricted" | "full";
+  allowExecution: boolean;
+  revision: string;
+  managedRecord: string | null;
+  roots: WorkspaceRootIdentity[];
+}
+export interface WorkspacePolicyChange {
+  previousRevision: string;
+  revision: string;
+  mode: WorkspaceAccessMode;
+  allowExecution: boolean;
+}
 
 export class WorkspacePolicy {
   readonly enabled: boolean;
-  #configuredExecution: boolean;
   readonly #file?: string;
-  #fileInfo?: ReturnType<typeof statSync>;
+  readonly #protected: string[];
+  #snapshot?: PolicySnapshot;
   #invalidated = false;
-  readonly mode: WorkspaceAccessMode;
-  readonly digest?: string;
-  readonly #roots: Array<{ lexical: string; canonical: string; dev: number; ino: number }> = [];
-  readonly #protected: string[] = [];
+  #auditBlocked = false;
+  #observer?: (change: WorkspacePolicyChange) => void;
 
   constructor(config: AppConfig) {
     this.enabled = Boolean(config.reachPolicyFile);
-    this.mode = this.enabled ? "restricted" : "legacy-unrestricted";
-    this.#configuredExecution = !this.enabled;
     this.#file = config.reachPolicyFile;
-    if (!config.reachPolicyFile) return;
-    try {
-      this.#fileInfo = statSync(config.reachPolicyFile);
-      const raw = readFileSync(config.reachPolicyFile, "utf8");
-      const policy = policySchema.parse(JSON.parse(raw));
-      this.digest = createHash("sha256").update(raw).digest("hex");
-      this.#protected = [config.reachStateDirectory, config.oauthStateFile, config.reachPolicyFile]
-        .flatMap(value => [path.resolve(value), canonicalTarget(path.resolve(value))]);
-
-      if (policy.version === 2 && policy.mode === "full") {
-        this.mode = "full";
-        this.#configuredExecution = true;
-        return;
-      }
-
-      this.mode = "restricted";
-      this.#configuredExecution = policy.allowExecution;
-      this.#roots = policy.roots.map(root => {
-        const lexical = path.resolve(root), canonical = realpathSync(lexical);
-        const info = statSync(canonical);
-        if (!info.isDirectory()) throw new Error("Root is not a directory");
-        return { lexical, canonical, dev: info.dev, ino: info.ino };
-      });
-    } catch { throw new Error("Invalid local workspace policy; startup refused"); }
+    this.#protected = config.reachPolicyFile ? [config.reachStateDirectory, config.oauthStateFile,
+      config.reachPolicyFile, policyHistoryDirectory(config.reachPolicyFile),
+      path.join(DEFAULT_MANAGED_BROWSER_PROFILE, MANAGED_BROWSER_ENDPOINT_NAME),
+      ...["mcp-token", "approval-key", "settings.json", "start.sh"].map(name => path.join(path.dirname(config.reachPolicyFile!), name))].map(value => path.resolve(value)) : [];
+    if (this.#file) {
+      try { this.#snapshot = this.#readSnapshot(); }
+      catch { throw new Error("Invalid local workspace policy; startup refused"); }
+    }
   }
 
-  get fullComputerAccess(): boolean { return this.mode === "full" && this.policyCurrent; }
-  get restricted(): boolean { return this.mode === "restricted"; }
-  get unrestrictedHostAccess(): boolean { return this.mode !== "restricted" && this.policyCurrent; }
+  // The callback records a validated transition before it can authorize a new effect.
+  // It receives no request token, credential, or policy file content.
+  observeChanges(observer: (change: WorkspacePolicyChange) => void): void { this.#observer = observer; }
+
+  #rawPolicy(): string {
+    return readBoundedPolicyFile(this.#file!);
+  }
+
+  #snapshotFrom(raw: string, document: WorkspacePolicyDocument): PolicySnapshot {
+    const record = readManagedPolicyRecord(this.#file!, raw);
+    if (record) readOwnerFile(this.#file!);
+    if (document.version === 2 && document.mode === "restricted" && document.revision && !record) {
+      throw Error("Managed policy revision lacks its owner record.");
+    }
+    if (document.version === 2 && document.mode === "full") {
+      return { schemaVersion: 2, mode: "full", allowExecution: true, revision: policyRevision(raw), managedRecord: null, roots: [] };
+    }
+    const roots = record?.roots ?? document.roots.map(root => {
+      try { return captureRootIdentity(root); }
+      catch { return unavailableRootIdentity(root); }
+    });
+    return { schemaVersion: document.version, mode: "restricted",
+      allowExecution: document.allowExecution, revision: policyRevision(raw),
+      managedRecord: record ? policyRecordDigest(record) : null, roots };
+  }
+  #readSnapshot(): PolicySnapshot {
+    const raw = this.#rawPolicy();
+    return this.#snapshotFrom(raw, workspacePolicySchema.parse(JSON.parse(raw)));
+  }
 
   get policyCurrent(): boolean {
     if (!this.#file) return true;
-    if (this.#invalidated) return false;
     try {
-      const current = statSync(this.#file);
-      const previous = this.#fileInfo;
-      if (previous && current.dev === previous.dev && current.ino === previous.ino &&
-          current.ctimeMs === previous.ctimeMs && current.mtimeMs === previous.mtimeMs &&
-          current.size === previous.size) return true;
-      if (current.isFile() && current.size <= 1024 * 1024 && createHash("sha256").update(readFileSync(this.#file)).digest("hex") === this.digest) {
-        this.#fileInfo = current;
-        return true;
+      const raw = this.#rawPolicy(), revision = policyRevision(raw);
+      const record = readManagedPolicyRecord(this.#file, raw);
+      const managedRecord = record ? policyRecordDigest(record) : null;
+      const previous = this.#snapshot!;
+      if (revision === previous.revision && managedRecord === previous.managedRecord) {
+        if (record) { readOwnerFile(this.#file); this.#invalidated = false; this.#auditBlocked = false; }
+        return !this.#invalidated;
       }
-    } catch { /* A missing or unreadable policy cannot authorize a new effect. */ }
-    this.#invalidated = true;
-    return false;
+      // Owner CLI commits the complete private record before replacing the policy.
+      // Arbitrary file edits retain the original fail-closed reload contract.
+      if (!record) throw Error("Policy changed without an owner-managed record.");
+      const candidate = this.#snapshotFrom(raw, workspacePolicySchema.parse(JSON.parse(raw)));
+      this.#observer?.({ previousRevision: previous.revision, revision: candidate.revision,
+        mode: candidate.mode, allowExecution: candidate.allowExecution });
+      this.#snapshot = candidate;
+      this.#invalidated = false;
+      this.#auditBlocked = false;
+      return true;
+    } catch (error) {
+      this.#auditBlocked = typeof error === "object" && error !== null && "code" in error && error.code === "AUDIT_UNAVAILABLE";
+      this.#invalidated = true;
+      return false;
+    }
   }
 
-  get allowExecution(): boolean { return this.#configuredExecution && this.policyCurrent; }
+  get mode(): WorkspaceAccessMode { this.policyCurrent; return this.#snapshot?.mode ?? "legacy-unrestricted"; }
+  get digest(): string | undefined { this.policyCurrent; return this.#snapshot?.revision; }
+  get fullComputerAccess(): boolean { return this.policyCurrent && this.#snapshot?.mode === "full"; }
+  get restricted(): boolean { this.policyCurrent; return this.#snapshot?.mode === "restricted"; }
+  get unrestrictedHostAccess(): boolean { return this.policyCurrent && this.#snapshot?.mode !== "restricted"; }
+  get allowExecution(): boolean { return this.policyCurrent && (this.#snapshot?.allowExecution ?? true); }
+
+  diagnostics() {
+    const current = this.policyCurrent, snapshot = this.#snapshot;
+    let persistedRevision: string | null = null, ownerUid: number | null = null;
+    try {
+      if (this.#file) {
+        persistedRevision = policyRevision(this.#rawPolicy());
+        ownerUid = statSync(this.#file).uid;
+      }
+    } catch { /* Report unavailable persisted state independently of the loaded snapshot. */ }
+    let recoveryAction: "recover_pending_transition" | "repair_managed_state" | "reload_unmanaged_policy" | "repair_audit_storage" | null = null;
+    if (!current && this.#file) {
+      recoveryAction = snapshot?.managedRecord ? "repair_managed_state" : "reload_unmanaged_policy";
+      try {
+        const head = readManagedPolicyHead(this.#file);
+        if (head) {
+          recoveryAction = "repair_managed_state";
+          if (head.pendingRevision) {
+            readPendingPolicyTransition(this.#file, readOwnerFile(this.#file), head);
+            recoveryAction = "recover_pending_transition";
+          }
+        }
+      } catch { recoveryAction = "repair_managed_state"; }
+      if (this.#auditBlocked) recoveryAction = "repair_audit_storage";
+    }
+    return {
+      mode: snapshot?.mode ?? "legacy-unrestricted", enabled: this.enabled, current,
+      revision: snapshot?.revision ?? null, persistedRevision, schemaVersion: snapshot?.schemaVersion ?? null,
+      policyFile: this.#file ?? null, historyDirectory: this.#file ? policyHistoryDirectory(this.#file) : null, ownerUid,
+      roots: describeRootIdentities(snapshot?.roots ?? [], Boolean(snapshot?.managedRecord)),
+      execution: { allowed: current && (snapshot?.allowExecution ?? true),
+        authority: current && (snapshot?.allowExecution ?? true) ? "host_account" as const : "disabled" as const, sandboxed: false as const },
+      reloadRequired: recoveryAction === "reload_unmanaged_policy", recoveryAction, ownerUidIsHumanProof: false as const,
+    };
+  }
 
   #assertCurrent(): void {
-    if (!this.policyCurrent) throw new PolicyDenied("POLICY_CHANGED", "Local workspace policy changed; reload the node before accepting new work");
+    if (!this.policyCurrent) {
+      if (this.#auditBlocked) throw new PolicyDenied("AUDIT_UNAVAILABLE", "Policy activation requires writable private audit storage");
+      throw new PolicyDenied("POLICY_CHANGED", "Local workspace policy changed; inspect owner status for recovery");
+    }
   }
-
   execution(): void {
     this.#assertCurrent();
-    if (!this.#configuredExecution) throw new PolicyDenied();
+    if (!(this.#snapshot?.allowExecution ?? true)) throw new PolicyDenied("WORKSPACE_DENIED", undefined, "execution_disabled");
   }
 
   #protectControlState(lexical: string, canonical: string, mutation: boolean): void {
-    // Even Full Computer Access excludes Reach's own credential/control state from direct file tools.
-    // Shell execution remains the service account's normal OS authority by design.
     const protectedPaths = this.#protected.flatMap(value => [value, canonicalTarget(value)]);
     for (const candidate of [lexical, canonical]) {
       if (protectedPaths.some(root => within(root, candidate) || (mutation && within(candidate, root)))) {
-        throw new PolicyDenied();
+        throw new PolicyDenied("WORKSPACE_DENIED", undefined, "control_state");
       }
     }
   }
@@ -154,30 +211,47 @@ export class WorkspacePolicy {
     if (!this.enabled) return target;
     this.#assertCurrent();
     try {
-      const lexical = path.resolve(target);
-      if (this.restricted && !this.#roots.some(root => within(root.lexical, lexical) || within(root.canonical, lexical))) {
+      const lexical = path.resolve(target), roots = this.#snapshot!.roots;
+      const lexicalCandidates = roots.filter(root => within(root.path, lexical) || (root.canonicalPath && within(root.canonicalPath, lexical)));
+      if (this.#snapshot!.mode === "restricted" && !lexicalCandidates.length) {
         throw new PolicyDenied("WORKSPACE_DENIED", undefined, "outside_workspace");
       }
       const canonical = canonicalTarget(lexical);
-      this.#protectControlState(lexical, canonical, mutation);
-      if (this.mode === "full") return lexical;
-
-      // Check all restricted-mode pins: moving or retargeting a configured root invalidates admission.
-      for (const root of this.#roots) {
-        const info = statSync(root.lexical);
-        if (realpathSync(root.lexical) !== root.canonical || info.dev !== root.dev || info.ino !== root.ino) throw new PolicyDenied();
+      // Resolve aliases before selecting a nested grant. Otherwise a long parent
+      // alias could conceal the stricter child identity and admit its replacement.
+      const candidates = roots.filter(root => lexicalCandidates.includes(root) ||
+        (root.canonicalPath && within(root.canonicalPath, canonical)));
+      const canonicalSpecificity = (entry: WorkspaceRootIdentity) =>
+        entry.canonicalPath && within(entry.canonicalPath, canonical) ? entry.canonicalPath.length : 0;
+      const root = candidates.sort((a, b) => canonicalSpecificity(b) - canonicalSpecificity(a) || b.path.length - a.path.length)[0];
+      const lexicalSpecificity = (entry: WorkspaceRootIdentity) => Math.max(
+        within(entry.path, lexical) ? entry.path.length : 0,
+        entry.canonicalPath && within(entry.canonicalPath, lexical) ? entry.canonicalPath.length : 0);
+      const lexicalRoot = lexicalCandidates.sort((a, b) => lexicalSpecificity(b) - lexicalSpecificity(a))[0];
+      // A retargeted approved alias must not become valid merely because its new
+      // destination happens to be another approved root.
+      for (const applicable of new Set([lexicalRoot, root])) {
+        if (!applicable) continue;
+        const state = inspectRootIdentity(applicable);
+        if (state !== "ready") {
+          const reason = state === "unavailable" ? "root_unavailable"
+            : state === "identity_changed" ? "root_identity_changed" : "root_identity_unverified";
+          throw new PolicyDenied("WORKSPACE_DENIED", undefined, reason);
+        }
       }
-      if (!this.#roots.some(root => within(root.canonical, canonical))) throw new PolicyDenied();
+      this.#protectControlState(lexical, canonical, mutation);
+      if (this.#snapshot!.mode === "full") return lexical;
+      if (!root?.canonicalPath || !within(root.canonicalPath, canonical)) {
+        throw new PolicyDenied("WORKSPACE_DENIED", undefined, "outside_workspace");
+      }
       for (const candidate of [lexical, canonical]) {
-        if (mutation && this.#roots.some(root => within(candidate, root.canonical) || within(candidate, root.lexical))) {
-          throw new PolicyDenied();
+        if (mutation && roots.some(entry => within(candidate, entry.path) || (entry.canonicalPath && within(candidate, entry.canonicalPath)))) {
+          throw new PolicyDenied("WORKSPACE_DENIED", undefined, "root_mutation");
         }
       }
       return lexical;
     } catch (error) { if (error instanceof PolicyDenied) throw error; throw new PolicyDenied(); }
   }
 
-  unsupported(): void {
-    if (this.mode === "restricted") throw new PolicyDenied();
-  }
+  unsupported(): void { if (this.restricted) throw new PolicyDenied(); }
 }

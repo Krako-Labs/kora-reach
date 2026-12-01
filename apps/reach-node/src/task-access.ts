@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { access, lstat, open, opendir, realpath, stat, statfs, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { policyDenialDetails } from "./policy-denial.js";
 import type { FileService } from "./file-service.js";
 import { admitHostExecution, executionScopeSchema, PolicyDenied, within } from "./workspace-policy.js";
 
@@ -111,14 +112,13 @@ export async function inspectTaskAccess(files: FileService, task: TaskAccess) {
         sampledBytes: bytesRead, wholeFileVerified: false, operationVerified: true, reason: "file_sample_read" };
     } finally { await handle.close(); }
   } catch (error) {
-    if (error instanceof PolicyDenied) return { ...report, state: "blocked", policy: "denied", reason: error.code,
-      ...(error.scopeReason ? { scopeReason: error.scopeReason } : {}) };
+    if (error instanceof PolicyDenied) return { ...report, ...policyDenialDetails(error), state: "blocked", policy: "denied", reason: error.code };
     switch (codeOf(error)) {
-      case "ENOENT": return { ...report, state: "blocked", reason: "path_not_found" };
+      case "ENOENT": return { ...report, state: "blocked", reason: "path_not_found", layer: "filesystem", recheckAfter: "path_created_or_restored" };
       case "ENOTDIR": return { ...report, state: "blocked", reason: "not_directory" };
       case "ENOSPC": return { ...report, state: "blocked", reason: "insufficient_space" };
-      case "EACCES": case "EPERM": return { ...report, state: "blocked", reason: "os_denied_cause_unverified" };
-      case "EROFS": return { ...report, state: "blocked", reason: "read_only_filesystem" };
+      case "EACCES": case "EPERM": return { ...report, state: "blocked", reason: "os_denied_cause_unverified", layer: "os_permissions", posixCauseVerified: false, macOSPrivacyCauseVerified: false, recheckAfter: "os_permission_changed" };
+      case "EROFS": return { ...report, state: "blocked", reason: "read_only_filesystem", layer: "filesystem", recheckAfter: "writable_mount_available" };
       default: return { ...report, state: "unknown", reason: "probe_failed" };
     }
   }

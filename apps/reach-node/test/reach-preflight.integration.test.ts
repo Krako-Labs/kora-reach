@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { startHttpServer } from "../src/http-server.js";
 import { createServices } from "../src/mcp-server.js";
+import { ReachStateWriterReservationError } from "../src/reach-durability.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -17,61 +18,82 @@ async function fixture(
   mode: "full" | "restricted", allowExecution: boolean,
   options: { managedConnected?: boolean; existingChromeConnected?: boolean } = {},
 ) {
-  const root = await mkdtemp(path.join(os.tmpdir(), "reach-preflight-"));
-  const workspace = path.join(root, "workspace");
-  await mkdir(workspace);
-  const policyFile = path.join(root, "policy.json");
-  await writeFile(policyFile, JSON.stringify(mode === "full"
-    ? { version: 2, mode }
-    : { version: 2, mode, roots: [workspace], allowExecution }), { mode: 0o600 });
-  const config = loadConfig({ KRAKO_REACH_PROFILE: "desktop",
-    MCP_HOST: "127.0.0.1",
-    MCP_AUTH_TOKEN: "preflight-fixture-only",
-    MCP_DEFAULT_CWD: workspace,
-    KRAKO_REACH_POLICY_FILE: policyFile,
-    KRAKO_REACH_STATE_DIR: path.join(root, "reach-state"),
-    MCP_OAUTH_STATE_FILE: path.join(root, "oauth.json"),
-  }, root);
-  config.port = 0;
-  const services = createServices(config);
-  const browserStart = vi.spyOn(services.browser!, "start");
-  const browserStatus = vi.spyOn(services.browser!, "status");
-  if (options.managedConnected !== undefined) {
-    browserStatus.mockResolvedValue({
-      running: true, connected: options.managedConnected, managed: true, tabs: 0,
-    });
+  // A fresh disposable state may hash to a port used by an unrelated host service.
+  // Retry only fixture allocation before a server exists; production state never moves.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const root = await mkdtemp(path.join(os.tmpdir(), "reach-preflight-"));
+    const owned: { server?: Awaited<ReturnType<typeof startHttpServer>>; client?: Client } = {};
+    let disposed = false;
+    const dispose = async () => {
+      if (disposed) return;
+      disposed = true;
+      try { await owned.client?.close(); }
+      finally {
+        try { await owned.server?.close(); }
+        finally { await rm(root, { recursive: true, force: true }); }
+      }
+    };
+    cleanup.push(dispose);
+    try {
+      const workspace = path.join(root, "workspace");
+      await mkdir(workspace);
+      const policyFile = path.join(root, "policy.json");
+      await writeFile(policyFile, JSON.stringify(mode === "full"
+        ? { version: 2, mode }
+        : { version: 2, mode, roots: [workspace], allowExecution }), { mode: 0o600 });
+      const config = loadConfig({ KRAKO_REACH_PROFILE: "desktop",
+        MCP_HOST: "127.0.0.1",
+        MCP_AUTH_TOKEN: "preflight-fixture-only",
+        MCP_DEFAULT_CWD: workspace,
+        KRAKO_REACH_POLICY_FILE: policyFile,
+        KRAKO_REACH_STATE_DIR: path.join(root, "reach-state"),
+        MCP_OAUTH_STATE_FILE: path.join(root, "oauth.json"),
+      }, root);
+      config.port = 0;
+      const services = createServices(config);
+      const browserStart = vi.spyOn(services.browser!, "start");
+      const browserStatus = vi.spyOn(services.browser!, "status");
+      if (options.managedConnected !== undefined) {
+        browserStatus.mockResolvedValue({
+          running: true, connected: options.managedConnected, managed: true, tabs: 0,
+        });
+      }
+      if (options.existingChromeConnected !== undefined) {
+        // Only the status method is used by the preflight. No browser attach is made.
+        services.existingChrome = {
+          status: vi.fn().mockResolvedValue({
+            running: options.existingChromeConnected, connected: options.existingChromeConnected,
+            managed: false, tabs: 0,
+          }),
+          close: vi.fn().mockResolvedValue(undefined),
+        } as unknown as typeof services.existingChrome;
+      }
+      const computerStatus = vi.spyOn(services.computer!, "status");
+      const server = await startHttpServer(config, services);
+      owned.server = server;
+      const address = server.httpServer.address();
+      if (!address || typeof address === "string") throw new Error("Missing test listener");
+      const endpoint = new URL("http://127.0.0.1:" + address.port + config.endpoint);
+      const client = new Client({ name: "reach-preflight-test", version: "1" });
+      owned.client = client;
+      const transport = new StreamableHTTPClientTransport(endpoint, {
+        requestInit: { headers: { authorization: "Bearer preflight-fixture-only" } },
+      });
+      await client.connect(transport);
+      const call = async (args: Record<string, unknown> = {}) => {
+        const result = await client.callTool({ name: "reach_preflight", arguments: args });
+        expect(result.isError).not.toBe(true);
+        return result.structuredContent as Record<string, unknown>;
+      };
+      return { root, workspace, config, call, client, endpoint, browserStart, browserStatus, computerStatus };
+    } catch (error) {
+      await dispose();
+      if (attempt < 2 && !owned.server && error instanceof ReachStateWriterReservationError &&
+          (error.ownerKind === "unidentified" || error.ownerKind === "foreign_listener")) continue;
+      throw error;
+    }
   }
-  if (options.existingChromeConnected !== undefined) {
-    // Only the status method is used by the preflight. No browser attach is made.
-    services.existingChrome = {
-      status: vi.fn().mockResolvedValue({
-        running: options.existingChromeConnected, connected: options.existingChromeConnected,
-        managed: false, tabs: 0,
-      }),
-      close: vi.fn().mockResolvedValue(undefined),
-    } as unknown as typeof services.existingChrome;
-  }
-  const computerStatus = vi.spyOn(services.computer!, "status");
-  const server = await startHttpServer(config, services);
-  const address = server.httpServer.address();
-  if (!address || typeof address === "string") throw new Error("Missing test listener");
-  const endpoint = new URL("http://127.0.0.1:" + address.port + config.endpoint);
-  const client = new Client({ name: "reach-preflight-test", version: "1" });
-  const transport = new StreamableHTTPClientTransport(endpoint, {
-    requestInit: { headers: { authorization: "Bearer preflight-fixture-only" } },
-  });
-  await client.connect(transport);
-  cleanup.push(async () => {
-    await client.close();
-    await server.close();
-    await rm(root, { recursive: true, force: true });
-  });
-  const call = async (args: Record<string, unknown> = {}) => {
-    const result = await client.callTool({ name: "reach_preflight", arguments: args });
-    expect(result.isError).not.toBe(true);
-    return result.structuredContent as Record<string, unknown>;
-  };
-  return { root, workspace, config, call, client, endpoint, browserStart, browserStatus, computerStatus };
+  throw new Error("Disposable preflight fixture allocation exhausted");
 }
 
 describe("Reach-first read-only capability preflight", () => {
@@ -381,5 +403,72 @@ describe("operation-specific access and shell admission", () => {
     expect(JSON.stringify(stopped)).not.toContain("session-private-fixture");
     await writeFile(configPath, original);
     expect((await f.call()).effectiveAccess).toMatchObject({ policyCurrent: false });
+  });
+});
+
+describe("explicit workspace policy diagnostics", () => {
+  it("exposes approved paths only through authenticated explicit diagnostics", async () => {
+    const f = await fixture("restricted", true);
+    expect(await f.call()).not.toHaveProperty("workspacePolicy");
+    const optIn = await f.call({ includeWorkspacePolicy: true });
+    expect(optIn.workspacePolicy).toMatchObject({
+      mode: "restricted", current: true,
+      roots: [expect.objectContaining({ path: f.workspace, state: "ready" })],
+      execution: { allowed: true, authority: "host_account", sandboxed: false },
+    });
+    const result = await f.client.callTool({ name: "reach_workspace_policy", arguments: {} });
+    expect(result.isError).not.toBe(true);
+    const data = result.structuredContent as Record<string, unknown>;
+    expect(data).toMatchObject({
+      contractVersion: "reach-workspace-policy/1",
+      policy: { revision: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      node: { id: expect.stringMatching(/^node_/) },
+      principal: { method: "static_bearer", kind: "shared_bearer", id: expect.stringMatching(/^[a-f0-9]{32}$/),
+        humanUserVerified: false, ownerAdministrationGranted: false },
+      ownerManagement: { remoteGrantToolAvailable: false },
+    });
+    expect(JSON.stringify(data)).not.toContain("preflight-fixture-only");
+    const second = await f.client.callTool({ name: "reach_workspace_policy", arguments: {} });
+    expect((second.structuredContent as Record<string, unknown>).principal).toEqual(data.principal);
+    const response = await fetch(f.endpoint, {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "reach_workspace_policy", arguments: {} } }),
+    });
+    expect(response.status).toBe(401);
+    expect(await response.text()).not.toContain(f.workspace);
+    const health = await (await fetch(new URL("/health", f.endpoint))).json();
+    expect(JSON.stringify(health)).not.toContain(f.workspace);
+    expect(health.workspacePolicyDiagnosticsVersion).toBe(1);
+    expect(f.browserStart).not.toHaveBeenCalled();
+    expect(f.computerStatus).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes a workspace denial from a missing authorized file and continues an admitted sibling", async () => {
+    const f = await fixture("restricted", true);
+    const result = await f.client.callTool({ name: "reach_workspace_policy", arguments: { taskAccess: [
+      { operation: "shell_workdir", path: path.join(f.root, "unapproved-project") },
+      { operation: "read_file", path: path.join(f.workspace, "missing.txt") },
+      { operation: "list_directory", path: f.workspace },
+    ] } });
+    expect(result.isError).not.toBe(true);
+    expect((result.structuredContent as Record<string, unknown>).taskAccess).toMatchObject([
+      { policy: "denied", reason: "WORKSPACE_DENIED", layer: "workspace_policy", scopeReason: "outside_workspace",
+        retryable: false, recheckAfter: "owner_scope_or_target_changed", independentWork: "continue_separately_admitted_actions" },
+      { policy: "admitted", reason: "path_not_found", layer: "filesystem" },
+      { policy: "admitted", state: "observed", operationVerified: true },
+    ]);
+  });
+
+  it("keeps stored and applied policy changes distinguishable without claiming an OS outage", async () => {
+    const f = await fixture("restricted", false);
+    await writeFile(f.config.reachPolicyFile!, JSON.stringify({ version: 2, mode: "restricted", roots: [f.workspace], allowExecution: true }));
+    const result = await f.client.callTool({ name: "reach_workspace_policy", arguments: {
+      taskAccess: { operation: "list_directory", path: f.workspace },
+    } });
+    expect(result.isError).not.toBe(true);
+    expect((result.structuredContent as Record<string, unknown>).policy).toMatchObject({ current: false, reloadRequired: true });
+    expect((result.structuredContent as Record<string, unknown>).taskAccess).toMatchObject({
+      policy: "denied", reason: "POLICY_CHANGED", layer: "workspace_policy", retryable: false,
+    });
   });
 });

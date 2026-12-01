@@ -27,10 +27,10 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
   const policy = services.fileService.policy ?? new WorkspacePolicy(config);
   server.registerTool("reach_preflight", {
     title: "KORA Reach capability and access preflight",
-    description: "Inspect the connected computer or server before reporting an access blocker. This read-only tool checks effective file/shell policy and configured capabilities. On desktop profiles, use this read-only tool to inspect effective file/shell policy, Chrome connection, and optional macOS permission grants. Supply taskAccess to probe one requested operation or up to eight independent operations. Continue admitted items when a sibling is blocked. It can read one byte or one directory entry and never returns contents or writes a file. Chrome disconnected or GUI unprobed is not proof that Reach is unavailable.",
-    inputSchema: { includeOsPermissions: z.boolean().default(false), includeInstalledServices: z.boolean().default(false), taskAccess: z.union([taskAccessSchema, z.array(taskAccessSchema).min(1).max(8)]).optional() },
+    description: "Inspect the connected computer or server before reporting an access blocker. This read-only tool checks effective file/shell policy and configured capabilities. On desktop profiles, use this read-only tool to inspect effective file/shell policy, Chrome connection, and optional macOS permission grants. Supply taskAccess to probe one requested operation or up to eight independent operations. Continue admitted items when a sibling is blocked. It can read one byte or one directory entry and never returns contents or writes a file. Set includeWorkspacePolicy to inspect approved roots and applied policy revision, or call reach_workspace_policy for detailed diagnosis. Chrome disconnected or GUI unprobed is not proof that Reach is unavailable.",
+    inputSchema: { includeOsPermissions: z.boolean().default(false), includeInstalledServices: z.boolean().default(false), includeWorkspacePolicy: z.boolean().default(false), taskAccess: z.union([taskAccessSchema, z.array(taskAccessSchema).min(1).max(8)]).optional() },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async ({ includeOsPermissions, includeInstalledServices, taskAccess }) => {
+  }, async ({ includeOsPermissions, includeInstalledServices, includeWorkspacePolicy, taskAccess }) => {
     const observedAt = new Date().toISOString();
     const buildIdentity = await readReachBuildIdentity();
     // Independent read-only probes run concurrently under one bounded deadline.
@@ -113,6 +113,7 @@ export function registerReachPreflight(server: McpServer, config: AppConfig, ser
         buildIdentity,
         runtimeParity: "not_verified",
       },
+      ...(includeWorkspacePolicy ? { workspacePolicy: policy.diagnostics() } : {}),
       effectiveAccess: {
         mode: policy.mode,
         policyCurrent: policy.policyCurrent,

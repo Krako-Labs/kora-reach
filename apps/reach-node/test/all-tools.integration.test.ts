@@ -24,6 +24,7 @@ const CORE_TOOLS = [
   "list_processes",
   "make_directory",
   "move_path",
+  "reach_workspace_policy",
   "read_file",
   "read_process",
   "remove_path",
@@ -180,6 +181,17 @@ describe.sequential("all registered MCP tools", () => {
       runtimeParity: "not_verified",
     });
     expect(JSON.stringify(result)).not.toContain("mcp-token");
+  });
+
+  it("inspects the applied workspace policy without adding a remote owner grant tool", async () => {
+    const result = await callOk("reach_workspace_policy");
+    expect(result).toMatchObject({ contractVersion: "reach-workspace-policy/1",
+      ownerManagement: { remoteGrantToolAvailable: false, requiresExplicitOwnerAuthorization: true },
+      principal: { humanUserVerified: false, ownerAdministrationGranted: false },
+    });
+    const listed = await client.listTools();
+    expect(listed.tools.find(tool => tool.name === "reach_workspace_policy")?.annotations?.readOnlyHint).toBe(true);
+    expect(listed.tools.map(tool => tool.name)).not.toContain("reach_workspace_grant");
   });
 
   it("publishes the exact tool inventory and annotations", async () => {

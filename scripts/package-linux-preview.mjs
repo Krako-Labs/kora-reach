@@ -112,6 +112,7 @@ export async function collectPreviewInputs(root, { withMail = false } = {}) {
   const fixed = [
     "package.json", "LICENSE", "NOTICE",
     "scripts/transfer-folders.py", "scripts/transfer-peer.py", "docs/FOLDER_TRANSFERS.md",
+    "scripts/workspace-policy.mjs", "docs/WORKSPACE_AUTHORIZATION.md",
     "apps/reach-node/package.json", "apps/reach-node/package-lock.json", "apps/reach-node/LICENSE",
     "scripts/setup-linux.mjs", "scripts/setup-work.mjs", "scripts/doctor-linux.mjs", "scripts/access-doctor.mjs", "scripts/chatgpt-work.mjs", "scripts/tailscale-status.mjs", "scripts/tailscale-apt-source.py",
     "docs/LINUX_SETUP.md", "docs/CHATGPT_FIRST_MCP.md",
