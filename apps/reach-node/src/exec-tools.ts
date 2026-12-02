@@ -49,14 +49,14 @@ export function registerExecTools(
   const environmentSchema = z
     .record(z.string(), z.string())
     .optional()
-    .describe("Environment variables added to or overriding the server process environment.");
+    .describe("Environment variables added to the child process. Protected noninteractive Git authentication defaults are applied after these values.");
 
   registerExecution?.(
     "exec_command",
     {
       title: "Execute command",
       description:
-        hostAuthority + "Run a shell command. Returns output immediately when complete or a process session ID when still running.",
+        hostAuthority + "Run a shell command with noninteractive Git authentication defaults. These defaults are not an OS sandbox and do not constrain explicitly invoked GUI programs. Use reach_auth_preflight before repository authentication. Returns output immediately when complete or a process session ID when still running.",
       inputSchema: {
         executionScope: executionScopeSchema.optional(),
         cmd: z.string().min(1).describe("Shell command or script to execute."),

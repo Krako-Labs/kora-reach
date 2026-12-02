@@ -7,6 +7,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
+import { buildNonInteractiveEnvironment } from "../apps/reach-node/src/auth-execution.js";
 
 const FILE_PATTERNS = [/\bduplicate(?:s| files?)?\b/i, /\borganize\b.*\bfolder\b/i, /\borganise\b.*\bfolder\b/i, /\bdedupe\b/i];
 const CODING_PATTERNS = [/\bfailing tests?\b/i, /\btests? pass\b/i, /\bfix\b.*\btests?\b/i, /\bkeep working\b.*\btests?\b/i];
@@ -82,7 +83,7 @@ export function runProcess(command, args, options) {
   return new Promise(function (resolve, reject) {
     var child = spawn(command, args, {
       cwd: options.cwd,
-      env: options.env || process.env,
+      env: buildNonInteractiveEnvironment(options.env || process.env),
       stdio: ["ignore", "pipe", "pipe"]
     });
     var stdout = "";

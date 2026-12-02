@@ -48,12 +48,15 @@ async function runtimePackageFixture(omit) {
     "docs/CHATGPT_FIRST_MCP.md":"fixture chat docs\n","docs/VERIFIED_CONTROL_QC.md":"fixture qc docs\n",
     "scripts/workspace-policy.mjs":"// fixture policy CLI\n","scripts/access-doctor.mjs":"// fixture diagnostics\n",
     "docs/WORKSPACE_AUTHORIZATION.md":"fixture policy docs\n",
+    "scripts/auth-state.mjs":"// fixture auth owner CLI\n","docs/NONINTERACTIVE_AUTH.md":"fixture auth docs\n",
     "scripts/transfer-folders.py":"# fixture local transfer\n","scripts/transfer-peer.py":"# fixture peer transfer\n",
     "docs/FOLDER_TRANSFERS.md":"fixture transfer docs\n",
     "apps/reach-node/package.json":JSON.stringify({name:"fixture-node",version:"0.0.0",type:"module",scripts:{build:"node build.mjs"}}),
     "apps/reach-node/package-lock.json":'{"lockfileVersion":3}\n',
-    "apps/reach-node/build.mjs":'import {mkdir,writeFile} from "node:fs/promises";\n' +
+    "apps/reach-node/src/auth-execution.js":"// authentication guard fixture\n",
+    "apps/reach-node/build.mjs":'import {mkdir,writeFile,readFile} from "node:fs/promises";\n' +
       'await mkdir("dist/src",{recursive:true});\n' +
+      'await writeFile("dist/src/auth-execution.js",await readFile("src/auth-execution.js"));\n' +
       'await writeFile("dist/src/server.js","// server fixture\\n");\n' +
       'for(const name of '+JSON.stringify(["task-access-isolation","task-access-worker","task-access-protocol"].filter(name=>name!==omit))+')'+
       ' await writeFile("dist/src/"+name+".js","// "+name+" fixture\\n");\n',
@@ -77,6 +80,14 @@ test("node package archive declares and carries its fixed task access runtime",a
     const report=JSON.parse(f.result.stdout.trim().split("\n").at(-1));
     const manifest=JSON.parse(execFileSync("/usr/bin/tar",["-xOzf",report.archive,"kora-reach-node/BUILD.json"],{encoding:"utf8"}));
     assert.deepEqual(manifest.taskAccessRuntime,taskAccessRuntime);
+    for (const relative of ["apps/reach-node/src/auth-execution.js", "apps/reach-node/dist/src/auth-execution.js"]) {
+      const bytes=execFileSync("/usr/bin/tar",["-xOzf",report.archive,"kora-reach-node/"+relative],{encoding:"utf8"});
+      assert.equal(bytes,"// authentication guard fixture\n");
+    }
+    for(const relative of ["scripts/auth-state.mjs","docs/NONINTERACTIVE_AUTH.md"]) {
+      const bytes=execFileSync("/usr/bin/tar",["-xOzf",report.archive,"kora-reach-node/"+relative],{encoding:"utf8"});
+      assert.ok(bytes.includes("fixture auth"));
+    }
     for(const [role,relative] of Object.entries(taskAccessRuntime)) {
       if(role==="version") continue;
       const bytes=execFileSync("/usr/bin/tar",["-xOzf",report.archive,"kora-reach-node/"+relative],{encoding:"utf8"});

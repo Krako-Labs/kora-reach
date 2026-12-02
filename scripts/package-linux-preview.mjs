@@ -120,7 +120,9 @@ export async function collectPreviewInputs(root, { withMail = false } = {}) {
     "package.json", "LICENSE", "NOTICE",
     "scripts/transfer-folders.py", "scripts/transfer-peer.py", "docs/FOLDER_TRANSFERS.md",
     "scripts/workspace-policy.mjs", "docs/WORKSPACE_AUTHORIZATION.md",
+    "scripts/auth-state.mjs", "docs/NONINTERACTIVE_AUTH.md",
     "apps/reach-node/package.json", "apps/reach-node/package-lock.json", "apps/reach-node/LICENSE",
+    "apps/reach-node/src/auth-execution.js",
     "scripts/setup-linux.mjs", "scripts/setup-work.mjs", "scripts/doctor-linux.mjs", "scripts/access-doctor.mjs", "scripts/chatgpt-work.mjs", "scripts/tailscale-status.mjs", "scripts/tailscale-apt-source.py",
     "docs/LINUX_SETUP.md", "docs/CHATGPT_FIRST_MCP.md",
     ...(withMail ? ["apps/reach-mail/package.json", "apps/reach-mail/README.md",
@@ -145,6 +147,11 @@ export async function collectPreviewInputs(root, { withMail = false } = {}) {
   await requireFile(root, "apps/reach-node/dist/src/server.js");
   for (const role of ["supervisor", "worker", "protocol"]) await requireFile(root, taskAccessRuntime[role]);
   await requireFile(root, "apps/reach-node/dist/src/reach-runner.mjs");
+  const authGuard = "apps/reach-node/dist/src/auth-execution.js";
+  await requireFile(root, authGuard);
+  if (!(await readFile(path.join(root, authGuard))).equals(await readFile(path.join(root, "apps/reach-node/src/auth-execution.js")))) {
+    throw Error("The compiled auth-execution.js differs from its source. Rebuild the server distribution.");
+  }
   const stagedAsset = "apps/reach-node/dist/src/staged-file.py";
   await requireFile(root, stagedAsset);
   if (!(await readFile(path.join(root, stagedAsset))).equals(await readFile(path.join(root, "apps/reach-node/src/staged-file.py")))) {

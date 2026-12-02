@@ -37,6 +37,14 @@ for (const role of ["supervisor", "worker", "protocol"]) {
   if (!info.isFile() || info.isSymbolicLink())
     throw Error("Task access runtime must use ordinary files: " + taskAccessRuntime[role]);
 }
+for (const relative of ["apps/reach-node/src/auth-execution.js", "apps/reach-node/dist/src/auth-execution.js"]) {
+  const info = await lstat(path.join(root, relative));
+  if (!info.isFile() || info.isSymbolicLink()) throw Error("Authentication guard must use ordinary files: " + relative);
+}
+if (!(await readFile(path.join(root, "apps/reach-node/src/auth-execution.js"))).equals(
+  await readFile(path.join(root, "apps/reach-node/dist/src/auth-execution.js")))) {
+  throw Error("Authentication guard runtime differs from its source. Rebuild the distribution.");
+}
 const temporary = await mkdtemp(path.join(os.tmpdir(),"reach-package-"));
 try {
   const staged = path.join(temporary,"kora-reach-node");
@@ -45,8 +53,10 @@ try {
   for (const relative of ["bin","src","package.json","LICENSE","NOTICE","README.md",
     "docs/CHATGPT_FIRST_MCP.md","docs/VERIFIED_CONTROL_QC.md",
     "scripts/workspace-policy.mjs","scripts/access-doctor.mjs","docs/WORKSPACE_AUTHORIZATION.md",
+    "scripts/auth-state.mjs","docs/NONINTERACTIVE_AUTH.md",
     "scripts/transfer-folders.py","scripts/transfer-peer.py","docs/FOLDER_TRANSFERS.md",
-    "apps/reach-node/package.json","apps/reach-node/package-lock.json","apps/reach-node/dist/src"]) {
+    "apps/reach-node/package.json","apps/reach-node/package-lock.json","apps/reach-node/dist/src",
+    "apps/reach-node/src/auth-execution.js"]) {
     const dest = path.join(staged,relative);
     await mkdir(path.dirname(dest),{recursive:true});
     await cp(path.join(root,relative),dest,{recursive:true});
