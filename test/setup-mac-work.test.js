@@ -72,7 +72,9 @@ test("fresh private Mac Work setup verifies identity, OAuth, file I/O and capabi
     await symlink(path.join(original, "node_modules"), path.join(node, "node_modules"), "dir");
     await exec(process.execPath, [path.join(node, "node_modules/typescript/bin/tsc"), "-p", node]);
 
-    await cp(path.join(node, "src/staged-file.py"), path.join(node, "dist/src/staged-file.py"));
+    for (const asset of ["staged-file.py", "auth-execution.js"]) {
+      await cp(path.join(node, "src", asset), path.join(node, "dist/src", asset));
+    }
 
     // Only child processes resolve this synthetic name to the loopback TLS relay.
     const resolver = path.join(temporary, "resolver.cjs"), cert = path.join(temporary, "cert.pem");

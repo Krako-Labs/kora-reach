@@ -566,3 +566,41 @@ test("requires the complete task access runtime even when its declaration is abs
   const missing=run(f,["--stage"]);assert.notEqual(missing.status,0);assert.match(missing.stderr,/task access runtime/i);
   await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
 });
+
+
+// Packaging-only fixture. Real owner state semantics run in the Reach Node CLI integration suite.
+const authManagementSupport=["scripts/auth-state.mjs","docs/NONINTERACTIVE_AUTH.md"];
+async function authManagementFixture() {
+  const f=await fixture(), repository=path.dirname(path.dirname(runner));
+  for(const name of authManagementSupport) {
+    await mkdir(path.dirname(path.join(f.candidate,name)),{recursive:true});
+    await writeFile(path.join(f.candidate,name),await readFile(path.join(repository,name)));
+  }
+  await writeFile(path.join(f.nodeDir,"dist/src/auth-failure-store.js"),
+    "export class AuthFailureStore { async status(key) { return {failureKey:key,revision:'b'.repeat(64),state:{status:'blocked'},stagedModule:true}; } }\n");
+  return f;
+}
+test("stages the authentication recovery CLI with its service module and protects its identity",async()=>{
+  const f=await authManagementFixture();
+  const first=run(f,["--stage"]); assert.equal(first.status,0,first.stderr);
+  const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0");
+  for(const name of authManagementSupport)
+    assert.deepEqual(await readFile(path.join(dest,name)),await readFile(path.join(f.candidate,name)));
+  const result=spawnSync(process.execPath,[path.join(dest,"scripts/auth-state.mjs"),"status","--state-dir",f.state,
+    "--failure-key","a".repeat(64)],{encoding:"utf8",timeout:10000});
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(JSON.parse(result.stdout).stagedModule,true);
+  assert.equal(JSON.parse(result.stdout).credentialAccessVerified,false);
+  await writeFile(path.join(dest,"scripts/auth-state.mjs"),"// altered owner CLI\n");
+  const repeated=run(f,["--stage"]); assert.notEqual(repeated.status,0);assert.match(repeated.stderr,/differs/);
+  await unchanged(f);
+});
+for(const removed of [["scripts/auth-state.mjs"],["docs/NONINTERACTIVE_AUTH.md"],authManagementSupport]) {
+  test("refuses an auth runtime without complete recovery support: "+removed.join(", "),async()=>{
+    const f=await authManagementFixture();
+    for(const name of removed) await rm(path.join(f.candidate,name));
+    const result=run(f,["--stage"]);assert.notEqual(result.status,0);
+    assert.match(result.stderr,/support files must be present together|requires its owner recovery/i);
+    await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
+  });
+}

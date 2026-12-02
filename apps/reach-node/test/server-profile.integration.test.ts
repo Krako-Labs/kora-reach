@@ -137,6 +137,11 @@ describe("Linux/server capability profile", () => {
     expect(deniedFile.isError).toBe(true);
     const deniedExec = await client!.callTool({ name: "exec_command", arguments: { cmd: "printf forbidden" } });
     expect(deniedExec.isError).toBe(true);
+    expect((await client!.listTools()).tools.map(tool => tool.name)).not.toContain("reach_auth_preflight");
+    const deniedAuth = await client!.callTool({ name: "reach_auth_preflight", arguments: {
+      projectPath: workspace, requestedCapability: "read", taskId: "server-denied-auth",
+    } });
+    expect(deniedAuth.isError).toBe(true);
     const deniedJob = await client!.callTool({ name: "reach_job_start", arguments: {
       command: "printf forbidden > forbidden.txt", cwd: workspace,
     } });

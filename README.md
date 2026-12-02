@@ -153,6 +153,7 @@ Supported test detection: npm, pnpm, bun, pytest, Cargo, and Go.
 **Experimental developer preview (separate setup)**
 
 - **ChatGPT → Mac:** authenticated file, command, browser, and macOS controls, subject to each Mac's permissions.
+- **Noninteractive Git authentication (source preview):** [inspect the approved repository route](docs/NONINTERACTIVE_AUTH.md) before authentication, suppress inherited credential helpers in autonomous child processes, and keep repeated failures from prompting again. Device deployment and full field acceptance are tracked separately.
 - **Persistent project approval:** an owner can [approve an exact project once](docs/WORKSPACE_AUTHORIZATION.md), inspect the blocking layer, and revoke access without recreating the MCP connection.
 - **Limited Persistent Goals:** observe an *already authorized* background job, restore its status after reconnect, and verify file evidence.
 - **Linux server prerelease ([v0.3.0-linux.1](https://github.com/Krako-Labs/kora-reach/releases/tag/v0.3.0-linux.1)):** authenticated files, commands, local tasks and persistent jobs without a desktop or Docker. The first real [ChatGPT Web-to-Linux canary passed](docs/LINUX_WEB_MCP_CANARY.md); see [Linux install and diagnostics](docs/LINUX_SETUP.md).
@@ -227,6 +228,7 @@ Repeat the same copy command after an interruption. Reach reuses the job and ver
 - **Commands can change things.** Local tests can execute project scripts. Optional Codex can edit source files inside its selected workspace. Commit your work or use a disposable copy first.
 - **Workspaces matter.** `--cwd` selects the CLI task directory. The MCP node has a separate workspace/execution policy. A denied path is not permission to bypass a restriction.
 - **File organization moves files.** Test on a temporary copy. Duplicates are reported, **not deleted**.
+- **Authentication defaults are scoped.** Autonomous children suppress inherited Git helpers and askpass. An explicitly invoked GUI or helper can override ambient defaults; this is not an OS sandbox. [Authentication behavior and limits](docs/NONINTERACTIVE_AUTH.md).
 - **No uncertain replays.** Browser clicks and submissions with unclear outcomes must be checked before retrying.
 - **MCP shell permissions are different.** Enabling shell execution can grant commands the Reach service account's normal host permissions; a file root restriction is not an OS sandbox.
 - **Local traces may contain private details.** Reach saves task metadata and execution results under `~/.local/share/kora-reach/runs/`. Review traces before sharing.

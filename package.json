@@ -18,7 +18,8 @@
     "docs/FOLDER_TRANSFERS.md",
     "README.md",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "apps/reach-node/src/auth-execution.js"
   ],
   "scripts": {
     "test": "node --test test/*.test.js",

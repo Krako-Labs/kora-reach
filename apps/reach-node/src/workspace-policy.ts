@@ -28,7 +28,7 @@ export function admitHostExecution(policy?: WorkspacePolicy, required: Execution
     throw new PolicyDenied("WORKSPACE_ISOLATION_UNAVAILABLE", "Workspace-only execution requires an OS-isolated runner");
   }
 }
-export const hostExecutionTools = new Set(["exec_command", "run_script", "write_stdin", "kora_local_task", "reach_job_start"]);
+export const hostExecutionTools = new Set(["exec_command", "run_script", "write_stdin", "kora_local_task", "reach_job_start", "reach_auth_preflight"]);
 export function canReadExecutionDetails(policy: WorkspacePolicy | undefined, cwd: string): boolean {
   if (!policy) return true;
   if (!policy.allowExecution) return false;

@@ -83,22 +83,32 @@ async function verifyTaskAccessRuntime(root, declaration) {
   if ((declaration !== undefined || found > 0) && found !== 3)
     throw Error("Task access runtime is incomplete");
 }
-const managementSupport=["scripts/workspace-policy.mjs","docs/WORKSPACE_AUTHORIZATION.md"];
+const managementGroups=[
+  ["scripts/workspace-policy.mjs","docs/WORKSPACE_AUTHORIZATION.md"],
+  ["scripts/auth-state.mjs","docs/NONINTERACTIVE_AUTH.md"],
+];
 async function payloadFiles(root) {
   const support=[];
-  for(const name of managementSupport) {
-    try {
-      // Check the parent before reading: a source or staged scripts/docs alias
-      // must not redirect owner-management code outside the selected release.
-      await ordinary(path.dirname(path.join(root,name)),"directory");
-      await ordinary(path.join(root,name),"file");
-      support.push(name);
-    } catch(error) {if(error.code!=="ENOENT") throw error;}
+  for(const group of managementGroups) {
+    const present=[];
+    for(const name of group) {
+      try {
+        // A scripts/docs alias must not redirect owner code outside this release.
+        await ordinary(path.dirname(path.join(root,name)),"directory");
+        await ordinary(path.join(root,name),"file");
+        present.push(name);
+      } catch(error) {if(error.code!=="ENOENT") throw error;}
+    }
+    if(present.length!==0 && present.length!==group.length)
+      throw Error("Management support files must be present together");
+    support.push(...present);
   }
-  // Older candidates have neither file. New candidates ship the fixed pair;
-  // no other repository scripts or documents are copied implicitly.
-  if(support.length!==0 && support.length!==managementSupport.length)
-    throw Error("Management support files must be present together");
+  // A runtime with persistent auth failures must include its recovery interface.
+  let authRuntime=false;
+  try { await ordinary(path.join(root,"apps/reach-node/dist/src/auth-failure-store.js"),"file"); authRuntime=true; }
+  catch(error) {if(error.code!=="ENOENT") throw error;}
+  if(authRuntime && !support.includes("scripts/auth-state.mjs"))
+    throw Error("Authentication runtime requires its owner recovery CLI and guide");
   return [...allowed,...support];
 }
 async function digest(root,distHash) {

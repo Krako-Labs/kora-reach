@@ -168,6 +168,7 @@ describe("workspace policy over real HTTP", () => {
       expect((await f.api("/api/reach/jobs", { command: "printf forbidden > marker.txt" })).status).toBe(403);
       for (const [name, args] of [
         ["exec_command", { cmd: "printf forbidden > marker.txt" }],
+        ["reach_auth_preflight", { projectPath: f.workspace, requestedCapability: "read", taskId: "denied-auth-probe" }],
         ["run_script", { runtime: "bash", script: "printf forbidden > marker.txt" }],
         ["write_stdin", { sessionId: "d4c13a16-c257-4abc-9cbf-1967be272c44", chars: "secret-input" }],
         ["apply_patch", { patch: "not-a-patch" }],

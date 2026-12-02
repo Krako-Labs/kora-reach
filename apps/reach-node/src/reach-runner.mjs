@@ -1,5 +1,6 @@
 // One detached owner for one Console job. Never replay a claimed run.
 import { spawn } from "node:child_process";
+import { buildNonInteractiveEnvironment } from "./auth-execution.js";
 import { createServer } from "node:http";
 import { timingSafeEqual, randomUUID } from "node:crypto";
 import { readFileSync, openSync, writeSync, closeSync, fsyncSync, renameSync } from "node:fs";
@@ -92,7 +93,7 @@ server.listen(0, "127.0.0.1", () => {
   const log = openSync(spec.logPath, "a", 0o600);
   try {
     child = spawn(spec.shell, ["-lc", spec.command], {
-      cwd: spec.cwd, env: process.env, detached: process.platform !== "win32",
+      cwd: spec.cwd, env: buildNonInteractiveEnvironment(), detached: process.platform !== "win32",
       stdio: ["ignore", log, log], windowsHide: true,
     });
     child.once("error", () => finish(null, null, "Shell could not be started"));

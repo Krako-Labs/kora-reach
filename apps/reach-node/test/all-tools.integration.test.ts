@@ -24,6 +24,7 @@ const CORE_TOOLS = [
   "list_processes",
   "make_directory",
   "move_path",
+  "reach_auth_preflight",
   "reach_workspace_policy",
   "read_file",
   "read_process",
@@ -192,6 +193,18 @@ describe.sequential("all registered MCP tools", () => {
     const listed = await client.listTools();
     expect(listed.tools.find(tool => tool.name === "reach_workspace_policy")?.annotations?.readOnlyHint).toBe(true);
     expect(listed.tools.map(tool => tool.name)).not.toContain("reach_workspace_grant");
+  });
+
+  it("exposes bounded auth preflight without a remote resume or interactive-mode grant", async () => {
+    const result = await callOk("reach_auth_preflight", {
+      projectPath: testRoot, requestedCapability: "read", taskId: "all-tools-auth-no-repo",
+    });
+    expect(result).toMatchObject({ status: "blocked", readAccess: "unverified", writeAccess: "unverified" });
+    const listed = await client.listTools();
+    const tool = listed.tools.find(item => item.name === "reach_auth_preflight");
+    expect(tool?.annotations?.readOnlyHint).toBe(true);
+    expect(Object.keys(tool!.inputSchema.properties!).sort()).toEqual(["projectPath", "requestedCapability", "taskId"]);
+    expect(listed.tools.map(item => item.name)).not.toContain("reach_auth_resume");
   });
 
   it("publishes the exact tool inventory and annotations", async () => {
