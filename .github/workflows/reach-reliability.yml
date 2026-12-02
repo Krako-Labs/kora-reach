@@ -45,6 +45,14 @@ jobs:
       - name: MCP typecheck, Swift compilation, integration tests (isolated workers)
         working-directory: apps/reach-node
         run: npm run check:ci
+      - name: Preserve owned Chrome popup diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owned-chrome-popup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kora-reach-browser-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 3
       - name: Validate root CLI packaging
         run: npm pack --dry-run --json > /dev/null
       - name: Enforce no fixture GUI on shared CI workers

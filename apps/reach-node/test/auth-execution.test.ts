@@ -160,33 +160,94 @@ describe("autonomous authentication guard with real Git", () => {
   });
 
   it.skipIf(process.platform === "win32")("bounds an exited leader's open pipe without claiming descendant cleanup", async () => {
-    const descendant = "setTimeout(() => process.exit(0), 1400)";
-    const parent = `const {spawn}=require("node:child_process");
+    const nonce = randomUUID();
+    const releaseFile = path.join(directory, "release-pipe-holder");
+    const closedFile = path.join(directory, "pipe-holder-closed");
+    const readyFile = path.join(directory, "pipe-holder-ready");
+    const descendant = `const fs=require("node:fs");
+      const nonce=${JSON.stringify(nonce)},releaseFile=${JSON.stringify(releaseFile)},closedFile=${JSON.stringify(closedFile)},readyFile=${JSON.stringify(readyFile)};
+      function close(reason) {
+        clearInterval(poll);clearTimeout(expiry);
+        fs.closeSync(1);fs.closeSync(2);
+        fs.writeFileSync(closedFile+".pending",JSON.stringify({nonce,pid:process.pid,stdoutClosed:true,stderrClosed:true,reason}),
+          {mode:0o600,flag:"wx"});
+        fs.renameSync(closedFile+".pending",closedFile);
+        process.exit(0);
+      }
+      const poll=setInterval(() => {
+        try { if(fs.readFileSync(releaseFile,"utf8")===nonce) close("released"); }
+        catch(error) { if(error.code!=="ENOENT") throw error; }
+      },25);
+      const expiry=setTimeout(() => close("expired"),5000);
+      const output=fs.fstatSync(1),errorOutput=fs.fstatSync(2);
+      fs.writeFileSync(readyFile+".pending",JSON.stringify({nonce,pid:process.pid,
+        stdoutOpen:output.isFIFO()||output.isSocket(),stderrOpen:errorOutput.isFIFO()||errorOutput.isSocket()}),
+        {mode:0o600,flag:"wx"});
+      fs.renameSync(readyFile+".pending",readyFile);`;
+    const bootstrap = `const {spawn}=require("node:child_process");
       const child=spawn(process.execPath,["-e",${JSON.stringify(descendant)}],
         {detached:true,stdio:["ignore",process.stdout,process.stderr]});
-      process.stdout.write(String(child.pid));child.unref();`;
-    const started = Date.now();
-    const result = await acceptance.runFixtureCommand(process.execPath, ["-e", parent], directory, env, 100);
-    const descendantPid = Number(result.stdout.trim());
+      child.on("error",error => {process.stderr.write("Fixture spawn failed: "+error.code);process.exitCode=1;});
+      process.stdout.write(String(child.pid ?? ""));child.unref();`;
+    // The shell leader exits independently of Node cold start. Its bootstrap
+    // creates a detached holder which retains the inherited output pipes.
+    const parent = `${shellQuote(process.execPath)} -e ${shellQuote(bootstrap)} &`;
+    const started = performance.now();
+    let runnerSettled = false;
+    let elapsedMs = 0;
+    const pending = acceptance.runFixtureCommand("/bin/sh", ["-c", parent], directory, env, 100)
+      .then((result: { code: number | string; stdout: string; stderr: string; timedOut: boolean; cleanupVerified: boolean }) => {
+        elapsedMs = performance.now() - started; runnerSettled = true; return result;
+      });
+    let readyReceipt: unknown;
+    let readyError: unknown;
+    let readyBeforeSettlement = false;
+    while (!runnerSettled) {
+      try {
+        readyReceipt = JSON.parse(await readFile(readyFile, "utf8"));
+        readyBeforeSettlement = !runnerSettled;
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") { readyError = error; break; }
+      }
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const result = await pending;
+    const pidText = result.stdout.trim();
+    const descendantPid = /^[1-9][0-9]*$/.test(pidText) ? Number(pidText) : undefined;
+    const closedBeforeRelease = await exists(closedFile);
+    let receipt: unknown;
+    let cleanupError: unknown;
+    // Release only this fixture's holder. PID polling cannot distinguish a live
+    // process from a zombie or PID reuse, and must not mask the primary failure
+    // when startup produced no PID (Number("") is 0, the caller's process group).
     try {
-      expect(Number.isInteger(descendantPid) && descendantPid > 1).toBe(true);
-      expect(result.code).toBe(0);
-      expect(result.timedOut).toBe(true);
-      expect(result.cleanupVerified).toBe(false);
-      expect(Date.now() - started).toBeLessThan(1200);
-      // The detached fixture self-exits. The runner must not signal a stale
-      // leader/group after observing its exit or misreport this as cleanup.
-      expect(() => process.kill(descendantPid, 0)).not.toThrow();
-    } finally {
-      const limit = Date.now() + 3000;
-      let gone = false;
-      while (Date.now() < limit) {
-        try { process.kill(descendantPid, 0); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") { gone = true; break; } throw error; }
+      await writeFile(releaseFile, nonce, { mode: 0o600, flag: "wx" });
+      const limit = performance.now() + 3000;
+      while (performance.now() < limit) {
+        try { receipt = JSON.parse(await readFile(closedFile, "utf8")); break; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         await new Promise(resolve => setTimeout(resolve, 25));
       }
-      if (!gone) throw Error("Self-expiring detached fixture did not terminate");
-    }
+    } catch (error) { cleanupError = error; }
+    // Keep the runner assertions first: a shutdown diagnostic must not replace
+    // evidence that the intended exited-leader condition was never reached.
+    expect(typeof descendantPid === "number" && Number.isSafeInteger(descendantPid) && descendantPid > 1,
+      "Fixture did not report an owned descendant PID: " + JSON.stringify({ code: result.code, stdout: result.stdout, stderr: result.stderr }))
+      .toBe(true);
+    expect(result.code).toBe(0);
+    expect(result.timedOut).toBe(true);
+    expect(result.cleanupVerified).toBe(false);
+    expect(elapsedMs).toBeLessThan(1200);
+    expect(readyError).toBeUndefined();
+    expect(readyBeforeSettlement, "Detached holder readiness was not observed before runner settlement").toBe(true);
+    expect(readyReceipt).toEqual({ nonce, pid: descendantPid, stdoutOpen: true, stderrOpen: true });
+    expect(closedBeforeRelease).toBe(false);
+    expect(cleanupError).toBeUndefined();
+    // This proves explicit descriptor closure, not OS reaping of an orphan.
+    // The runner's cleanup result above must remain unverified.
+    expect(receipt).toEqual({
+      nonce, pid: descendantPid, stdoutClosed: true, stderrClosed: true, reason: "released",
+    });
   });
-
 });
