@@ -12,6 +12,7 @@ import type { McpServices } from "./mcp-server.js";
 import type { AppConfig } from "./config.js";
 import { atomicJson, durableExclusiveClaim, durableLink, syncDirectory } from "./reach-durability.js";
 import { FileEvidence } from "./file-evidence.js";
+import { observeBrowserTabs } from "./browser-tab-observation.js";
 import { ControlError, externalUploadHandoff } from "./control-errors.js";
 import { locateKoraCli } from "./kora-tools.js";
 import { errorResult, imageResult, runAuditedTool } from "./tool-result.js";
@@ -199,7 +200,12 @@ export function registerControlWorkflow(
           ] as const) {
             if (!port || (requested && session !== (requested === "managed" ? "managed" : "attached"))) continue;
             try {
-              sources[session] = (await retryObservation(session, attempts, () => port.listTabs()))
+              const observation = await retryObservation(session, attempts, () => observeBrowserTabs(port));
+              if (!observation.complete) sources[session + "Observation"] = {
+                complete: false, unavailable: observation.unavailable, connected: observation.connected,
+                trackedTabs: observation.trackedTabs, observedAt: observation.observedAt,
+              };
+              sources[session] = observation.tabs
                 .filter(
                   (t) =>
                     t.title.toLowerCase().includes(titleContains.toLowerCase()) &&
@@ -220,7 +226,10 @@ export function registerControlWorkflow(
     if (!dom) return;
     try {
       const found = await retryObservation("cdp", attempts, async () => {
-        const tabs = (await dom.listTabs()).filter(tab => tab.origin === t.origin && tab.title === t.title);
+        const observation = await observeBrowserTabs(dom);
+        if (!observation.connected || observation.unavailable.some(tab => !tab.origin || tab.origin === t.origin))
+          return { status: "browser_tabs_incomplete" };
+        const tabs = observation.tabs.filter(tab => tab.origin === t.origin && tab.title === t.title);
         if (tabs.length > 1) return { status: "ambiguous_tab" };
         if (!tabs.length) { attempts.push("cdp_target_missing"); return; }
         const tab = tabs[0]!;

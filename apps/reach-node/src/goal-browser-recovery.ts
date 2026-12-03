@@ -1,3 +1,4 @@
+import { observeBrowserTabs } from "./browser-tab-observation.js";
 import { createHash } from "node:crypto";
 import { readPrivateGoalFile } from "./goal-target-file.js";
 import { z } from "zod/v4";
@@ -53,7 +54,10 @@ export async function inspectBrowserGoalReadOnly(request: BrowserRequest, servic
   if (!browser?.observeGoalPage) return {state:"pending",code:"browser_session_unavailable"};
   if (action.kind === "browser_apply") return {state:"pending",code:"browser_independent_receipt_required"};
   const urls = new Set([action.sourceUrl,action.link?.destinationUrl]);
-  const tabs = (await browser.listTabs()).filter(t => urls.has(t.url));
+  const observation = await observeBrowserTabs(browser);
+  if (!observation.connected || observation.unavailable.some(tab => !tab.url || urls.has(tab.url)))
+    return {state:"pending",code:"browser_tabs_incomplete"};
+  const tabs = observation.tabs.filter(t => urls.has(t.url));
   if (tabs.length !== 1) return {state:"pending",code:tabs.length ? "browser_ambiguous_tab" : "browser_target_not_observed"};
   return browser.observeGoalPage(tabs[0]!.id,action);
 }
@@ -86,7 +90,10 @@ export async function inspectBrowserGoal(request: z.infer<typeof browserActionSc
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       await authorize();
-      const tabs = (await browser.listTabs()).filter(tab => urls.has(tab.url));
+      const observation = await observeBrowserTabs(browser);
+      if (!observation.connected || observation.unavailable.some(tab => !tab.url || urls.has(tab.url)))
+        return {state:"pending",code:"browser_tabs_incomplete"};
+      const tabs = observation.tabs.filter(tab => urls.has(tab.url));
       if (tabs.length !== 1) return {state:"pending", code:tabs.length ? "browser_ambiguous_tab" : "browser_target_not_observed"};
       const result = await browser.reconcileGoalPage(tabs[0]!.id, action, claim, authorize);
       if (effect && result.state === "verified" && result.code === "browser_saved_setting_verified") {
