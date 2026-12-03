@@ -86,10 +86,16 @@ const managedSessionError = () => new ControlError(
   "CDP_UNAVAILABLE", "The saved managed browser identity could not be verified",
 );
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
-const chromeArguments = (profile: string, port: number) => [
+const chromeArguments = (profile: string, port: number, legacy = false) => [
   `--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1",
-  `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "about:blank",
+  `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
+  // Match Playwright's launch default for newly owned Chrome processes.
+  // Existing managed processes retain their exact recorded legacy arguments.
+  ...(legacy ? [] : ["--disable-back-forward-cache"]), "about:blank",
 ];
+const chromeCommands = (identity: Pick<ManagedEndpoint, "executable" | "profile" | "port">) =>
+  [false, true].map(legacy => [identity.executable,
+    ...chromeArguments(identity.profile, identity.port, legacy)].join(" "));
 
 async function profileIdentity(directory: string, create = false) {
   if (create) await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -112,8 +118,8 @@ async function readManagedEndpoint(directory: string): Promise<ManagedEndpoint |
     const record = managedEndpointSchema.parse(JSON.parse(await handle.readFile("utf8")));
     if (record.profile !== profile.profile || record.profileDevice !== profile.profileDevice ||
         record.profileInode !== profile.profileInode || record.uid !== process.geteuid?.() ||
-        !CHROME_CANDIDATES.includes(record.executable) || record.commandSha256 !==
-          digest([record.executable, ...chromeArguments(record.profile, record.port)].join(" "))) throw managedSessionError();
+        !CHROME_CANDIDATES.includes(record.executable) ||
+        !chromeCommands(record).some(command => record.commandSha256 === digest(command))) throw managedSessionError();
     const current = await lstat(file);
     if (current.dev !== info.dev || current.ino !== info.ino || current.size !== info.size ||
         current.mtimeMs !== info.mtimeMs || current.ctimeMs !== info.ctimeMs) throw managedSessionError();
@@ -184,9 +190,8 @@ async function managedProcess(identity: Pick<ManagedEndpoint, "pid" | "port" | "
       "-iTCP:" + identity.port, "-sTCP:LISTEN", "-Fn"], options),
   ]);
   const fields = /^(\d+)\s+([^\r\n]+)$/.exec(metadata.stdout.trim());
-  const expected = [identity.executable, ...chromeArguments(identity.profile, identity.port)].join(" ");
-  if (!fields || Number(fields[1]) !== process.geteuid?.() || executable.stdout.trim() !== identity.executable ||
-      command.stdout.trim() !== expected ||
+  const expected = chromeCommands(identity).find(candidate => candidate === command.stdout.trim());
+  if (!fields || !expected || Number(fields[1]) !== process.geteuid?.() || executable.stdout.trim() !== identity.executable ||
       !sockets.stdout.split("\n").includes("n127.0.0.1:" + identity.port)) throw managedSessionError();
   return { uid: Number(fields[1]), startedAt: fields[2]!, commandSha256: digest(expected) };
 }
@@ -647,7 +652,9 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
 
   async history(tabId: string, action: "back" | "forward" | "reload"): Promise<BrowserTab> {
     const page = await this.#page(tabId);
-    try { if (action === "back") await page.goBack({ timeout: 15_000, waitUntil: "commit" }); else if (action === "forward") await page.goForward({ timeout: 15_000, waitUntil: "commit" }); else await page.reload({ timeout: 15_000, waitUntil: "commit" }); } catch (error) { timeoutError(error, true); }
+    // A committed navigation may still be parsing. Use its existing navigation
+    // budget for document readiness before starting the bounded title read.
+    try { if (action === "back") await page.goBack({ timeout: 15_000, waitUntil: "domcontentloaded" }); else if (action === "forward") await page.goForward({ timeout: 15_000, waitUntil: "domcontentloaded" }); else await page.reload({ timeout: 15_000, waitUntil: "domcontentloaded" }); } catch (error) { timeoutError(error, true); }
     return this.getTab(tabId);
   }
 

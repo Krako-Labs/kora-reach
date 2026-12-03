@@ -1,4 +1,5 @@
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { syncBuiltinESMExports } from "node:module";
 import { fork, spawnSync, type ChildProcess } from "node:child_process";
@@ -41,10 +42,21 @@ async function fixture() {
   const worker = path.join(directory, "worker.mjs");
   await writeFile(worker, `
 import { PlaywrightBrowserAdapter } from ${JSON.stringify(source)};
+import childProcess from "node:child_process";
+import { realpathSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 const [mode, profile, origin] = process.argv.slice(2);
+if (mode === "start-legacy") {
+  // Build the previous launch recipe in this disposable worker only.
+  const spawn = childProcess.spawn;
+  childProcess.spawn = (command, args, ...rest) => spawn(command,
+    Array.isArray(args) && args.includes("--user-data-dir=" + realpathSync(profile))
+      ? args.filter(arg => arg !== "--disable-back-forward-cache") : args, ...rest);
+  syncBuiltinESMExports();
+}
 const browser = new PlaywrightBrowserAdapter(profile);
 const answer = value => process.send(value, () => process.exit(0));
-if (mode === "start") {
+if (mode === "start" || mode === "start-legacy") {
   await browser.start();
   const tab = (await browser.listTabs())[0];
   await browser.navigate(tab.id, origin + "/login");
@@ -119,6 +131,9 @@ describe.skipIf(process.platform !== "darwin")("managed browser process recovery
     const ready = await message(first);
     expect(ready.state).toBe("ready");
     test.trackChrome(ready.pid as number);
+    const command = spawnSync("/bin/ps", ["-ww", "-p", String(ready.pid), "-o", "command="], { encoding: "utf8", timeout: 2000 });
+    expect(command.status).toBe(0);
+    expect(command.stdout).toContain(" --disable-back-forward-cache ");
     const closing = message(first);
     first.send("close");
     expect((await closing).state).toBe("closed");
@@ -132,6 +147,39 @@ describe.skipIf(process.platform !== "darwin")("managed browser process recovery
     expect(alive(ready.pid as number)).toBe(false);
     expect(test.counts).toEqual({ reads: readsBeforeResume, writes: 0 });
     await expect(readFile(path.join(test.profile, ".kora-managed-endpoint.json"))).rejects.toMatchObject({code:"ENOENT"});
+  }, 45_000);
+
+  // Value: protects=upgrades reconnect exact legacy argv without restarting or rewriting identity;
+  // fails_when=current launch flags are required for an already running legacy browser;
+  // why_new=restart fixtures otherwise use only the current launch recipe;
+  // seam=owned-worker spawn; no_claim=legacy BFCache history is repaired.
+  it("preserves a legacy managed browser and descriptor during reconnect", async () => {
+    const test = await fixture();
+    const first = test.launch("start-legacy"), ready = await message(first);
+    expect(ready.state).toBe("ready"); test.trackChrome(ready.pid as number);
+    const command = spawnSync("/bin/ps", ["-ww", "-p", String(ready.pid), "-o", "command="], { encoding: "utf8", timeout: 2000 });
+    expect(command.status).toBe(0);
+    expect(command.stdout).not.toContain("--disable-back-forward-cache");
+    const file = path.join(test.profile, ".kora-managed-endpoint.json");
+    const original = await readFile(file, "utf8");
+    expect(JSON.parse(original).commandSha256).toBe(createHash("sha256").update(command.stdout.trim()).digest("hex"));
+    const closing = message(first); first.send("close");
+    expect((await closing).state).toBe("closed"); expect(await exited(first)).toBe(0);
+    const before = { ...test.counts };
+    const recovered = new PlaywrightBrowserAdapter(test.profile);
+    try {
+      const tabs = await recovered.listTabs();
+      const target = tabs.find(tab => new URL(tab.url).pathname === "/page");
+      expect(target).toBeDefined();
+      expect((await recovered.snapshot(target!.id, 30)).elements.some(item => item.name === "Synthetic owner")).toBe(true);
+      expect(recovered.managedPid()).toBe(ready.pid);
+      expect(await readFile(file, "utf8")).toBe(original);
+      await recovered.close();
+      expect(alive(ready.pid as number)).toBe(true);
+      expect(await readFile(file, "utf8")).toBe(original);
+      expect(test.counts).toEqual(before);
+    } finally { await recovered.stop(true); }
+    expect(alive(ready.pid as number)).toBe(false);
   }, 45_000);
 
   it("preserves the same owned Chrome through actual launchd bootout", async () => {
@@ -238,6 +286,15 @@ describe.skipIf(process.platform !== "darwin")("managed browser process recovery
     ["reused start time", (record: Record<string, unknown>) => { record.startedAt = "Mon Jan  1 00:00:00 2001"; }],
     ["changed DevTools identity", (record: Record<string, unknown>) => { record.browserId = "00000000-0000-0000-0000-000000000000"; }],
     ["untrusted executable", (record: Record<string, unknown>) => { record.executable = process.execPath; }],
+    ["a different known argv recipe", (record: Record<string, unknown>) => {
+      const legacy = [record.executable, "--remote-debugging-port=" + record.port,
+        "--remote-debugging-address=127.0.0.1", "--user-data-dir=" + record.profile,
+        "--no-first-run", "--no-default-browser-check", "about:blank"].join(" ");
+      record.commandSha256 = createHash("sha256").update(legacy).digest("hex");
+    }],
+    ["an unknown argv recipe", (record: Record<string, unknown>) => {
+      record.commandSha256 = createHash("sha256").update("unapproved launch arguments").digest("hex");
+    }],
     ["out of range port", (record: Record<string, unknown>) => { record.port = 0; }],
   ] as const)("rejects a saved endpoint with %s", async (_name, change) => {
     const test = await fixture();

@@ -81,11 +81,13 @@ A code describes the observation. It does not establish why the operating system
 
 Each title read has a 1.5-second observation deadline. Concurrent and repeated requests share one bounded result while the underlying Playwright read remains unresolved. A timeout does not start another title request. A later settlement releases that cache so a fresh observation can recover.
 
-The deadline applies to title reads, not initial browser connection establishment. Playwright does not expose cancellation for `Page.title()`. If an underlying call never settles, that tab remains unavailable until the connection or page lifecycle is recovered through an authorized path.
+The deadline applies to title reads, not initial browser connection establishment. Back, forward and reload operations first wait for DOMContentLoaded within their existing 15-second navigation budget, then start the separate title observation. Playwright does not expose cancellation for `Page.title()`. If an underlying call never settles, that tab remains unavailable until the connection or page lifecycle is recovered through an authorized path.
 
 The adapter checks navigation revisions, closure, crash and connection state before publishing the rows. This prevents an old document title from being paired with a new URL and catches a row that changes while another tab is still being read.
 
 For TypeScript callers, `BrowserPort.listTabs()` still returns `BrowserTab[]` on a complete observation. An incomplete observation throws `BrowserTabEnumerationError` with structured data. Call `observeBrowserTabs()` when the caller can handle partial results. An unchanged caller receives an explicit failure instead of silently treating an incomplete list as complete.
+
+Newly owned Chrome processes use Playwright's default `--disable-back-forward-cache` flag so history navigation uses supported lifecycle events. Existing managed processes retain their recorded launch arguments. Reconnection accepts only the exact legacy or current recipe and still requires its process identity and recorded command hash to match. This preserves a running legacy session; it does not repair that session's existing back/forward-cache behavior.
 
 This source change does not update an installed Reach process. It also does not change host permission prompts, website authentication, browser shutdown behavior, or managed-job lifetime.
 
