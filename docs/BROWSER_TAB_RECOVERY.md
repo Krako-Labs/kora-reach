@@ -79,11 +79,13 @@ A code describes the observation. It does not establish why the operating system
 
 ## Implementation and limits
 
-Each title read has a 1.5-second observation deadline. Concurrent and repeated requests share one bounded result while the underlying Playwright read remains unresolved. A timeout does not start another title request. A later settlement releases that cache so a fresh observation can recover.
+Each tab observation has one 1.5-second deadline. It reads the title through Playwright's utility context and the same page's main context in parallel. A valid result from either context can recover metadata when the other context is unavailable. Both reads use the same browser connection and perform no navigation or input.
 
-The deadline applies to title reads, not initial browser connection establishment. Back, forward and reload operations first wait for DOMContentLoaded within their existing 15-second navigation budget, then start the separate title observation. Playwright does not expose cancellation for `Page.title()`. If an underlying call never settles, that tab remains unavailable until the connection or page lifecycle is recovered through an authorized path.
+Each context retains at most one unresolved request per page. Concurrent and repeated observations share that request's bounded result. A timeout does not start another request in that context. When the underlying request settles, that context can make a fresh observation. An old document's pending request cannot supply a title for the new document or prevent the other context from observing it.
 
-The adapter checks navigation revisions, closure, crash and connection state before publishing the rows. This prevents an old document title from being paired with a new URL and catches a row that changes while another tab is still being read.
+The deadline applies to title observation, not initial browser connection establishment. Back, forward and reload operations first wait for DOMContentLoaded within their existing 15-second navigation budget, then start the separate title observation. Playwright does not expose cancellation for these reads. If neither context returns valid metadata, the tab stays unavailable. Two permanently unresolved reads remain cached; an authorized connection or page recovery may still be necessary.
+
+The adapter accepts only string titles. Main-context results must also report the same document URL. Each read carries its starting navigation revision. The adapter checks that revision, closure, crash and connection state before publishing each row and the combined inventory. This prevents an old document title from being paired with a new URL and catches a row that changes while another tab is still being read. A title is tab metadata; it is not evidence of account identity, a saved setting, or goal completion.
 
 For TypeScript callers, `BrowserPort.listTabs()` still returns `BrowserTab[]` on a complete observation. An incomplete observation throws `BrowserTabEnumerationError` with structured data. Call `observeBrowserTabs()` when the caller can handle partial results. An unchanged caller receives an explicit failure instead of silently treating an incomplete list as complete.
 
@@ -105,8 +107,11 @@ npx vitest run --maxWorkers=1 test/goal-browser-recovery.integration.test.ts
 npm run typecheck
 ```
 
-The isolation suite covers 16 tracked pages with one failure, complete and empty results, concurrent and repeated timeout reads, closure, crash, disconnect, navigation races, sanitized failures, and independent target selection.
+The isolation suite covers 16 tracked pages with one failure, complete and empty results, concurrent and repeated timeout reads, closure, crash, disconnect, navigation races, sanitized failures, and independent target selection. It also checks one stalled context with a working alternative, two stalled contexts sharing one deadline, stale requests from a previous document, and invalid main-context results.
 
-The real Chrome test runs on macOS. It creates its own profile, loopback site and synthetic authenticated session, then deliberately crashes one renderer with CDP. It verifies a usable authenticated healthy tab, the same Chrome process, no repeated fixture network operation, repeated partial observations, and cleanup of its own browser. It never attaches to the user's existing Chrome. Optional `KORA_TAB_QA_DIR` retains JSON evidence and a screenshot in a new test-owned directory.
+The real Chrome test runs on macOS. It creates its own profile, loopback site and synthetic authenticated session. One recovery check holds only the utility title API pending while the real main-context read returns the title. It checks the same document, Chrome process and network request counts, releases the injected stall, then deliberately crashes one renderer with CDP. It verifies a usable authenticated healthy tab, the same Chrome process, no repeated fixture network operation, repeated partial observations, and cleanup of its own browser. It never attaches to the user's existing Chrome. Optional `KORA_TAB_QA_DIR` retains JSON evidence and a screenshot in a new test-owned directory.
 
 The goal suite separately checks that uncertain target identity stays pending and that an unrelated unavailable page does not prevent one approved operation. These tests do not prove recovery of existing production sessions or actual Chrome behavior on Windows and Linux.
+
+
+Before pushing a candidate, run the full existing checks: `npm run check` from the repository root, then `npm run check:ci` from `apps/reach-node`. The focused commands above cover this feature; they do not replace the full checks. Hosted CI on the new commit is a separate gate. A local pass does not establish that another runtime or operating system passed.

@@ -14,7 +14,8 @@ import { startHttpServer } from "../src/http-server.js";
 
 // Value: protects=healthy tabs remain readable after a real renderer crash;
 // fails_when=one crashed Page.title rejects all rows; why_new=existing Chrome tests
-// never crash a renderer; seam=none; no_claim=production sessions and root-cause recovery.
+// never crash a renderer; seam=one utility-title request is held during the additional
+// alternate-read phase; the later renderer crash is real. No claim of production or CI root-cause recovery.
 describe.skipIf(process.platform !== "darwin")("isolated real Chrome tab failure", () => {
   it("keeps the same Chrome and authenticated healthy page after one renderer crashes", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "reach-real-tab-crash-"));
@@ -69,6 +70,43 @@ describe.skipIf(process.platform !== "darwin")("isolated real Chrome tab failure
         new URL("http://127.0.0.1:"+endpoint.port+"/mcp"),
         {requestInit:{headers:{Authorization:"Bearer "+token}}},
       ));
+      // Failure injection holds only the utility title API. The main-context DOM
+      // read, MCP call, browser process and document are all real and unchanged.
+      const beforeDocument=await healthy.evaluate(()=>({
+        title:document.title,url:location.href,timeOrigin:performance.timeOrigin,
+      }));
+      const beforeAlternateRequests={...requests},alternateStarted=performance.now();
+      let releaseUtility: ((title:string)=>void)|undefined;
+      const stalledTitle=vi.spyOn(healthy,"title").mockImplementation(()=>
+        new Promise(resolve=>{releaseUtility=resolve;}));
+      const actualMainRead=vi.spyOn(healthy,"evaluate");
+      let alternateObservation: Record<string,unknown>;
+      try {
+        const recovered=await client.callTool({name:"browser_get_tab",arguments:{tabId:healthyTab.id}});
+        expect(recovered.isError).not.toBe(true);
+        expect(recovered.structuredContent).toMatchObject({
+          id:healthyTab.id,title:beforeDocument.title,url:beforeDocument.url,
+        });
+        expect(stalledTitle).toHaveBeenCalledTimes(1);
+        expect(actualMainRead).toHaveBeenCalledTimes(1);
+        actualMainRead.mockRestore();
+        const afterDocument=await healthy.evaluate(()=>({
+          title:document.title,url:location.href,timeOrigin:performance.timeOrigin,
+        }));
+        expect(afterDocument).toEqual(beforeDocument);
+        expect(browser.managedPid()).toBe(chromePid);
+        expect(requests).toEqual(beforeAlternateRequests);
+        alternateObservation={
+          injection:"one unresolved utility Page.title call; no renderer or main-world injection",
+          elapsedMs:performance.now()-alternateStarted,utilityRequests:1,actualMainReadCalls:1,
+          observation:recovered.structuredContent,documentBefore:beforeDocument,documentAfter:afterDocument,
+          pidUnchanged:browser.managedPid()===chromePid,
+          requestsBefore:beforeAlternateRequests,requestsAfter:{...requests},
+        };
+      } finally {
+        stalledTitle.mockRestore();actualMainRead.mockRestore();
+        releaseUtility?.(beforeDocument.title);
+      }
       const cdp=await crashContext.newCDPSession(bad);
       let timeout: ReturnType<typeof setTimeout> | undefined;
       const crashed=new Promise<void>((resolve,reject)=>{
@@ -103,6 +141,7 @@ describe.skipIf(process.platform !== "darwin")("isolated real Chrome tab failure
         pidUnchanged:browser.managedPid()===chromePid,elapsedMs:performance.now()-started,
         observation:result.structuredContent,repeatedObservation:again.structuredContent,
         authenticatedHealthyPage:true,requestsBefore,requestsAfter:{...requests},
+        alternateTitleObservation:alternateObservation,
         productionBrowserTouched:false,
       };
       const evidenceDir=process.env.KORA_TAB_QA_DIR;

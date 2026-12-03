@@ -28,7 +28,9 @@ interface RefState { generation: number; documentToken: string; selectors: Map<s
 interface PendingDialog { type: string; message: string; accept: (text?: string) => Promise<void>; dismiss: () => Promise<void>; }
 
 const TAB_TITLE_TIMEOUT_MS = 1500;
-type TitleRead = { title: string } | { error: unknown } | { timedOut: true };
+type TitleRead = { title: string; url?: string } | { error: unknown } | { timedOut: true } | { changed: true };
+interface PendingTitleRead { revision: number; promise: Promise<TitleRead>; }
+type TitleChannel = "utility" | "main";
 type TabRead = { tab: BrowserTab } | { unavailable: UnavailableBrowserTab };
 
 const CHROME_CANDIDATES = [
@@ -239,7 +241,7 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
   #dialogWaiters = new Map<string, () => void>();
   #nextTab = 1;
   #crashedPages = new WeakSet<Page>();
-  #titleReads = new WeakMap<Page, { revision: number; promise: Promise<TitleRead> }>();
+  #titleReads = { utility: new WeakMap<Page, PendingTitleRead>(), main: new WeakMap<Page, PendingTitleRead>() };
   #pageRevisions = new WeakMap<Page, number>();
 
   constructor(profileDirectory = PROFILE, private readonly attachPort?: number) {
@@ -335,7 +337,7 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
     }).catch(() => { throw managedSessionError(); });
   }
 
-  async #disconnect(): Promise<void> { this.#browser = undefined; this.#tabs.clear(); this.#refs.clear(); this.#dialogs.clear(); this.#dialogWaiters.clear(); this.#titleReads = new WeakMap(); }
+  async #disconnect(): Promise<void> { this.#browser = undefined; this.#tabs.clear(); this.#refs.clear(); this.#dialogs.clear(); this.#dialogWaiters.clear(); this.#titleReads = { utility: new WeakMap(), main: new WeakMap() }; }
 
   #rebuildTabs(): void {
     this.#tabs.clear();
@@ -427,9 +429,42 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
 
   async close(): Promise<void> { await this.stop(false); }
 
+
+  #readTitle(page: Page, revision: number, channel: TitleChannel, deadline: number): Promise<TitleRead> {
+    const cache = this.#titleReads[channel];
+    let pending = cache.get(page);
+    if (!pending) {
+      let complete!: (value: TitleRead) => void;
+      pending = { revision, promise: new Promise<TitleRead>(resolve => { complete = resolve; }) };
+      cache.set(page, pending);
+      const current = pending;
+      const timer = setTimeout(() => complete({ timedOut: true }), Math.max(0, deadline - performance.now()));
+      // One actual request and one completion chain per page and channel.
+      // A timed-out result stays cached until that underlying request settles.
+      void Promise.resolve().then(async (): Promise<TitleRead> => {
+        const observed = channel === "utility" ? { title: await page.title() } :
+          await page.evaluate(() => ({ title: document.title, url: location.href }));
+        if (!observed || typeof observed.title !== "string" ||
+            (channel === "main" && (!("url" in observed) || typeof observed.url !== "string"))) {
+          return { error: new Error("Invalid title observation") };
+        }
+        return observed;
+      }).catch(error => ({ error })).then(result => {
+        if ("error" in result && result.error instanceof Error && /target crashed|page crashed/i.test(result.error.message) &&
+            revision === (this.#pageRevisions.get(page) ?? 0)) this.#crashedPages.add(page);
+        clearTimeout(timer); complete(result);
+        if (cache.get(page) === current) cache.delete(page);
+      });
+    }
+    // An old unresolved channel cannot supply metadata for a new document, but
+    // it must not block a different channel from observing that new document.
+    return pending.revision === revision ? pending.promise : Promise.resolve({ changed: true });
+  }
+
   async #readTab(page: Page, id: string, browser: Browser): Promise<TabRead> {
     let metadata: BrowserTab | undefined;
     const revision = this.#pageRevisions.get(page) ?? 0;
+    const deadline = performance.now() + TAB_TITLE_TIMEOUT_MS;
     const unavailable = (code: BrowserTabFailureCode): TabRead => ({
       unavailable: { id, ...(metadata && code !== "TAB_CHANGED" && revision === (this.#pageRevisions.get(page) ?? 0) ? { origin: metadata.origin,
         ...(/^https?:/.test(metadata.url) ? { url: metadata.url.split(/[?#]/, 1)[0] } : {}) } : {}), code },
@@ -441,30 +476,28 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
       metadata = tab(page, id);
       const initial = state();
       if (initial) return unavailable(initial);
-      // Reuse a pending title read after a deadline. Repeated discovery must not
-      // accumulate unbounded CDP requests for one unresponsive renderer.
-      let pending = this.#titleReads.get(page);
-      if (!pending) {
-        let complete!: (value: TitleRead) => void;
-        pending = { revision, promise: new Promise<TitleRead>(resolve => { complete = resolve; }) };
-        this.#titleReads.set(page, pending);
-        const current = pending;
-        const timer = setTimeout(() => complete({ timedOut: true }), TAB_TITLE_TIMEOUT_MS);
-        // One bounded result and one settlement handler per actual CDP request.
-        // A timed-out result stays cached until that request really settles.
-        void Promise.resolve().then(() => page.title())
-          .then(title => ({ title }), error => ({ error })).then(result => {
-            clearTimeout(timer); complete(result);
-            if (this.#titleReads.get(page) === current) this.#titleReads.delete(page);
-          });
+      const documentUrl = page.url();
+      // Both read-only worlds share one deadline. A working channel may recover
+      // metadata without another navigation, connection or mutation.
+      const observations = (["utility", "main"] as const).map(channel =>
+        this.#readTitle(page, revision, channel, deadline).then(read => {
+          if ("title" in read) {
+            if (read.url !== undefined && read.url !== documentUrl) throw { changed: true };
+            return read;
+          }
+          throw read;
+        }));
+      let read: TitleRead;
+      try { read = await Promise.any(observations); }
+      catch (error) {
+        const failures = error instanceof AggregateError ? error.errors as TitleRead[] : [{ error }];
+        read = failures.find(failure => "changed" in failure) ??
+          failures.find(failure => "timedOut" in failure) ?? failures[0]!;
       }
-      // Navigation cannot cancel Page.title(). Retain the one in-flight request
-      // until it settles, and never combine an old document title with a new URL.
-      if (pending.revision !== revision) return unavailable("TAB_CHANGED");
-      const read = await pending.promise;
       const changed = state();
       if (changed) return unavailable(changed);
       if (revision !== (this.#pageRevisions.get(page) ?? 0)) return unavailable("TAB_CHANGED");
+      if ("changed" in read) return unavailable("TAB_CHANGED");
       if ("timedOut" in read) return unavailable("TAB_TITLE_TIMEOUT");
       if ("error" in read) {
         // Raw Playwright errors can contain page URLs and user data. Publish only

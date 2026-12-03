@@ -234,7 +234,9 @@ export class ReachJobManager {
 
   async get(id: string): Promise<ReachJob & { output: string }> {
     await this.#operations;
-    const job = this.#require(id);
+    // Reconciliation can publish while log I/O awaits. Keep this response on
+    // its starting observation; #publicJob still checks current access below.
+    const job = { ...this.#require(id) };
     const output = canReadExecutionDetails(this.#fileService.policy, job.cwd) ? await this.#readLog(id) : "";
     const visible = this.#publicJob(job);
     return { ...visible, output: visible.contentAccess === "withheld" ? "" : output };
@@ -406,41 +408,48 @@ export class ReachJobManager {
   async #reconcile(job: StoredReachJob): Promise<void> {
     if (job.status !== "running" && job.recovery !== "unverified") return;
     const previous = JSON.stringify(job);
+    // Readers can run while log/artifact I/O awaits. Keep the published object
+    // unchanged until the full next observation has been durably committed.
+    const next: StoredReachJob = { ...job };
     let terminal = false;
     try {
-      const identity = this.#identity(job);
-      const result = await inspectRunner(this.#runDirectory(job), identity);
+      const identity = this.#identity(next);
+      const result = await inspectRunner(this.#runDirectory(next), identity);
       if (result) {
-        job.status = result.status;
-        job.exitCode = result.exitCode;
-        job.endedAt = result.endedAt;
-        job.error = result.error;
-        job.recovery = "terminal";
+        next.status = result.status;
+        next.exitCode = result.exitCode;
+        next.endedAt = result.endedAt;
+        next.error = result.error;
+        next.recovery = "terminal";
         terminal = true;
       } else {
-        job.status = "running";
-        job.recovery = "attached";
-        delete job.endedAt;
-        delete job.error;
+        next.status = "running";
+        next.recovery = "attached";
+        delete next.endedAt;
+        delete next.error;
       }
     } catch {
-      job.status = "interrupted";
-      job.recovery = "unverified";
-      delete job.endedAt;
-      delete job.exitCode;
-      job.error = "Runner outcome is unverified; automatic retry and signalling are disabled";
+      next.status = "interrupted";
+      next.recovery = "unverified";
+      delete next.endedAt;
+      delete next.exitCode;
+      next.error = "Runner outcome is unverified; automatic retry and signalling are disabled";
     }
-    if (job.recovery !== "unverified" &&
-        (terminal || Date.now() - (this.#lastArtifactScan.get(job.id) ?? 0) >= 1000)) {
-      this.#lastArtifactScan.set(job.id, Date.now());
-      job.artifacts = await this.#collectArtifacts(job);
+    if (next.recovery !== "unverified" &&
+        (terminal || Date.now() - (this.#lastArtifactScan.get(next.id) ?? 0) >= 1000)) {
+      this.#lastArtifactScan.set(next.id, Date.now());
+      next.artifacts = await this.#collectArtifacts(next);
     }
-    if (JSON.stringify(job) !== previous) {
-      const old = JSON.parse(previous) as StoredReachJob;
-      if (job.status !== old.status || job.recovery !== old.recovery) {
-        await this.#observation(job, terminal ? "reconciled" : job.recovery === "unverified" ? "interrupted" : "recovered");
+    if (JSON.stringify(next) !== previous) {
+      if (next.status !== job.status || next.recovery !== job.recovery) {
+        await this.#observation(next, terminal ? "reconciled" : next.recovery === "unverified" ? "interrupted" : "recovered");
       }
-      await this.#persist();
+      await this.#persist(next);
+      // Preserve references held by start/stop/retry, and publish synchronously.
+      for (const field of ["endedAt", "exitCode", "error"] as const) {
+        if (!(field in next)) delete job[field];
+      }
+      Object.assign(job, next);
     }
     if (terminal) {
       this.#baselines.delete(job.id);
@@ -510,8 +519,10 @@ export class ReachJobManager {
     }
   }
 
-  #persist(): Promise<void> {
-    const state: PersistedState = { version: 2, jobs: [...this.#jobs.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)) };
+  #persist(replacement?: StoredReachJob): Promise<void> {
+    const jobs = [...this.#jobs.values()].map(job =>
+      replacement && job.id === replacement.id ? replacement : job);
+    const state: PersistedState = { version: 2, jobs: jobs.sort((a, b) => b.startedAt.localeCompare(a.startedAt)) };
     return atomicJson(this.#stateFile, state);
   }
 

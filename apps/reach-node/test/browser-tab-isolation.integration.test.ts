@@ -18,6 +18,7 @@ import { startHttpServer } from "../src/http-server.js";
 class FixturePage extends EventEmitter {
   closed = false;
   title = vi.fn<() => Promise<string>>().mockResolvedValue("Healthy");
+  evaluate = vi.fn<() => Promise<unknown>>().mockRejectedValue(Error("No alternate context in this fixture"));
   url() { return "https://fixture.invalid/" + this.index; }
   isClosed() { return this.closed; }
   mainFrame() { return this; }
@@ -244,6 +245,128 @@ describe("tab enumeration isolation", () => {
     expect((result.structuredContent as { unavailable: unknown[] }).unavailable).toEqual([
       { id: "tab-1", code: change === "navigate" ? "TAB_CHANGED" : change === "close" ? "TAB_CLOSED" : "TAB_CRASHED" },
     ]);
+  });
+
+  // Value: protects=same-document read-only recovery when one execution world stalls;
+  // fails_when=title observation depends on one runtime channel;
+  // why_new=whole-tab failures cannot distinguish two independent read paths;
+  // seam=CDP page methods; no_claim=the original hosted-CI context cause is established.
+  it("observes a fresh current title through the main world while utility stays pending", async () => {
+    const page = new FixturePage(0);
+    let release!: (title: string) => void;
+    page.title.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    page.evaluate.mockResolvedValue({ title: "Main observed", url: page.url() });
+    const { client, browser } = await fixture([page]);
+    try {
+      const result = await client.callTool({ name: "browser_list_tabs", arguments: {} });
+      expect(result.structuredContent).toMatchObject({ complete: true, tabs: [{ id: "tab-1", title: "Main observed" }], unavailable: [] });
+      page.evaluate.mockResolvedValue({ title: "Main refreshed", url: page.url() });
+      expect(await browser.getTab("tab-1")).toMatchObject({ title: "Main refreshed" });
+      expect(page.title).toHaveBeenCalledTimes(1);
+      expect(page.evaluate).toHaveBeenCalledTimes(2);
+    } finally { release?.("Late utility"); }
+  });
+
+  it("keeps utility observations fresh while one main-world request stays pending", async () => {
+    const page = new FixturePage(0);
+    let release!: (value: unknown) => void;
+    page.evaluate.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    const { browser } = await fixture([page]);
+    try {
+      expect(await browser.getTab("tab-1")).toMatchObject({ title: "Healthy" });
+      page.title.mockResolvedValue("Utility refreshed");
+      expect(await browser.getTab("tab-1")).toMatchObject({ title: "Utility refreshed" });
+      expect(page.title).toHaveBeenCalledTimes(2);
+      expect(page.evaluate).toHaveBeenCalledTimes(1);
+    } finally { release?.({ title: "Late main", url: page.url() }); }
+  });
+
+  it("shares one deadline and one pending request per channel when both worlds stall", async () => {
+    const page = new FixturePage(0);
+    let releaseUtility!: (value: string) => void, releaseMain!: (value: unknown) => void;
+    page.title.mockImplementation(() => new Promise(resolve => { releaseUtility = resolve; }));
+    page.evaluate.mockImplementation(() => new Promise(resolve => { releaseMain = resolve; }));
+    const { client } = await fixture([page]);
+    try {
+      const started = performance.now();
+      const results = await Promise.all(Array.from({ length: 4 }, () =>
+        client.callTool({ name: "browser_list_tabs", arguments: {} })));
+      // gstack-timing-ok: both contexts share the existing 1500 ms budget, with scheduling headroom.
+      expect(performance.now() - started).toBeLessThan(2600);
+      for (const result of results) expect(result.structuredContent).toMatchObject({
+        complete: false, tabs: [], unavailable: [{ id: "tab-1", code: "TAB_TITLE_TIMEOUT" }],
+      });
+      const next = await client.callTool({ name: "browser_list_tabs", arguments: {} });
+      expect(next.structuredContent).toMatchObject({ complete: false, tabs: [], unavailable: [{ code: "TAB_TITLE_TIMEOUT" }] });
+      expect(page.title).toHaveBeenCalledTimes(1);
+      expect(page.evaluate).toHaveBeenCalledTimes(1);
+    } finally { releaseUtility?.("Utility"); releaseMain?.({ title: "Main", url: page.url() }); }
+  }, 10_000);
+
+  it("does not reuse an old utility generation when a new main observation can verify the current document", async () => {
+    const page = new FixturePage(0);
+    const { browser } = await fixture([page]);
+    await browser.getTab("tab-1");
+    let utilityStarted!: () => void, mainStarted!: () => void;
+    const utilityReady = new Promise<void>(resolve => { utilityStarted = resolve; });
+    const mainReady = new Promise<void>(resolve => { mainStarted = resolve; });
+    let releaseUtility!: (value: string) => void, releaseMain!: (value: unknown) => void;
+    page.title.mockImplementationOnce(() => { utilityStarted(); return new Promise(resolve => { releaseUtility = resolve; }); });
+    page.evaluate.mockImplementationOnce(() => { mainStarted(); return new Promise(resolve => { releaseMain = resolve; }); });
+    const before = page.url();
+    const prior = browser.getTab("tab-1").catch(error => error);
+    await Promise.all([utilityReady, mainReady]);
+    page.url = () => "https://fixture.invalid/current";
+    page.emit("framenavigated", page);
+    releaseMain({ title: "Old main", url: before });
+    expect(await prior).toMatchObject({ code: "TAB_UNAVAILABLE", details: { tab: { code: "TAB_CHANGED" } } });
+    page.evaluate.mockResolvedValue({ title: "Current main", url: page.url() });
+    try {
+      expect(await browser.getTab("tab-1")).toMatchObject({ title: "Current main", url: page.url() });
+      expect(page.title).toHaveBeenCalledTimes(2);
+      expect(page.evaluate).toHaveBeenCalledTimes(3);
+    } finally { releaseUtility("Old utility"); }
+  });
+
+  it.each(["non-string", "throwing"] as const)("rejects an invalid main-world title without leaking errors: %s", async kind => {
+    const page = new FixturePage(0);
+    page.title.mockRejectedValue(Error("private utility token=do-not-expose"));
+    if (kind === "non-string") page.evaluate.mockResolvedValue({ title: { token: "do-not-expose" }, url: page.url() });
+    else page.evaluate.mockRejectedValue(Error("private getter token=do-not-expose"));
+    const { client } = await fixture([page]);
+    const result = await client.callTool({ name: "browser_list_tabs", arguments: {} });
+    expect(result.structuredContent).toMatchObject({ complete: false, tabs: [], unavailable: [{ code: "TAB_OBSERVATION_FAILED" }] });
+    expect(JSON.stringify(result)).not.toContain("do-not-expose");
+    expect(JSON.stringify(result)).not.toContain("private getter");
+  });
+
+  it("rejects main-world metadata from a different document URL", async () => {
+    const page = new FixturePage(0);
+    page.title.mockRejectedValue(Error("Unavailable utility context"));
+    page.evaluate.mockResolvedValue({ title: "Other document", url: "https://fixture.invalid/other" });
+    const { client } = await fixture([page]);
+    const result = await client.callTool({ name: "browser_list_tabs", arguments: {} });
+    expect(result.structuredContent).toMatchObject({ complete: false, tabs: [], unavailable: [{ code: "TAB_CHANGED" }] });
+  });
+
+  it.each(["navigate", "close", "crash", "disconnect"] as const)("checks lifecycle before accepting an alternate title: %s", async change => {
+    const page = new FixturePage(0);
+    let release!: (value: string) => void;
+    page.title.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    const { client, fake } = await fixture([page]);
+    page.evaluate.mockImplementation(async () => {
+      if (change === "navigate") { page.url = () => "https://fixture.invalid/changed"; page.emit("framenavigated", page); }
+      else if (change === "close") { page.closed = true; page.emit("close"); }
+      else if (change === "crash") page.emit("crash");
+      else await fake.close();
+      return { title: "Invalid late observation", url: page.url() };
+    });
+    try {
+      const result = await client.callTool({ name: "browser_list_tabs", arguments: {} });
+      const code = change === "navigate" ? "TAB_CHANGED" : change === "close" ? "TAB_CLOSED" :
+        change === "crash" ? "TAB_CRASHED" : "BROWSER_DISCONNECTED";
+      expect(result.structuredContent).toMatchObject({ complete: false, tabs: [], unavailable: [{ code }] });
+    } finally { release?.("Late utility"); }
   });
 
 });
