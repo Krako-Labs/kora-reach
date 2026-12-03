@@ -2,6 +2,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { ControlError, externalUploadHandoff } from "./control-errors.js";
+import { observeBrowserTabs } from "./browser-tab-observation.js";
 import type { BrowserPort } from "./ports/browser-port.js";
 import type { WorkspacePolicy } from "./workspace-policy.js";
 import type { ReachAudit } from "./reach-audit.js";
@@ -24,7 +25,7 @@ export function registerBrowserTools(server: McpServer, browser: BrowserPort, po
   server.registerTool("browser_start", { title: "Start managed browser", description: "Start or reconnect to the isolated visible managed Chrome profile.", inputSchema: {}, annotations: write }, () => run("start", {}, true, () => browser.start()));
   server.registerTool("browser_status", { title: "Browser status", description: "Inspect managed browser status without exposing its CDP endpoint.", inputSchema: {}, annotations: read }, () => run("status", {}, false, () => browser.status()));
   server.registerTool("browser_stop", { title: "Stop browser connection", description: "Disconnect the agent, optionally terminating managed Chrome. The profile is never deleted.", inputSchema: { terminateManagedBrowser: z.boolean().default(false) }, annotations: write }, ({ terminateManagedBrowser }) => run("stop", {}, true, () => browser.stop(terminateManagedBrowser)));
-  server.registerTool("browser_list_tabs", { title: "List browser tabs", description: "List managed Chrome tabs using Reach tab IDs.", inputSchema: {}, annotations: read }, () => run("list_tabs", {}, false, async () => ({ tabs: await browser.listTabs() })));
+  server.registerTool("browser_list_tabs", { title: "List browser tabs", description: "Observe managed Chrome tabs using Reach tab IDs. Partial results include unavailable tabs and complete=false; a missing target is not proved absent.", inputSchema: {}, annotations: read }, () => run("list_tabs", {}, false, () => observeBrowserTabs(browser)));
   server.registerTool("browser_get_tab", { title: "Get browser tab", description: "Get safe metadata for one managed tab.", inputSchema: { tabId }, annotations: read }, ({ tabId }) => run("get_tab", {}, false, () => browser.getTab(tabId)));
   server.registerTool("browser_snapshot", { title: "Snapshot browser tab", description: "Return bounded visible, interactive semantic elements and snapshot-scoped refs.", inputSchema: { tabId, maxElements: z.number().int().min(1).max(1000).default(200) }, annotations: read }, ({ tabId, maxElements }) => run("snapshot", {}, false, () => browser.snapshot(tabId, maxElements)));
   server.registerTool("browser_screenshot", { title: "Screenshot browser tab", description: "Return a PNG image of the current tab without permanent storage.", inputSchema: { tabId }, annotations: read }, ({ tabId }) => shot(tabId));

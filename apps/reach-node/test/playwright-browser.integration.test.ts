@@ -27,7 +27,7 @@ async function diagnosticRead<T>(operation: () => Promise<T>, timeoutMs = 800): 
   } finally { clearTimeout(timer!); }
 }
 
-// Evidence for the hosted macOS Popup timeout. Observe only this disposable
+// Evidence for hosted macOS browser failures. Observe only this disposable
 // connection; do not retry input, bring a window forward, or change click options.
 async function popupDiagnostics(owned: Browser | undefined, origin: string,
   fixtureRequests: () => Array<{ atMs: number; path: string }>,
@@ -103,14 +103,21 @@ async function popupDiagnostics(owned: Browser | undefined, origin: string,
       const dialogOpen = (event: { type: string; url: string; hasBrowserHandler?: boolean }) => record("cdp.Page.javascriptDialogOpening", { type: event.type, url: safeUrl(event.url), hasBrowserHandler: event.hasBrowserHandler });
       const dialogClose = (event: { result: boolean }) => record("cdp.Page.javascriptDialogClosed", { result: event.result });
       const loadingStart = () => record("cdp.Page.frameStartedLoading"), loadingStop = () => record("cdp.Page.frameStoppedLoading");
+      const navigated = (event: { frame: { url: string; loaderId: string; parentId?: string }; type?: string }) => {
+        if (!event.frame.parentId) record("cdp.Page.frameNavigated", {
+          type: event.type ?? "unreported", loaderId: event.frame.loaderId, url: safeUrl(event.frame.url),
+        });
+      };
       const crashed = () => record("cdp.Inspector.targetCrashed"), detached = () => record("cdp.Inspector.detached");
       pageCdp.on("Page.windowOpen", windowOpen); pageCdp.on("Page.javascriptDialogOpening", dialogOpen);
       pageCdp.on("Page.javascriptDialogClosed", dialogClose); pageCdp.on("Page.frameStartedLoading", loadingStart);
-      pageCdp.on("Page.frameStoppedLoading", loadingStop); pageCdp.on("Inspector.targetCrashed", crashed);
+      pageCdp.on("Page.frameStoppedLoading", loadingStop); pageCdp.on("Page.frameNavigated", navigated);
+      pageCdp.on("Inspector.targetCrashed", crashed);
       pageCdp.on("Inspector.detached", detached);
       removers.push(() => pageSession.off("Page.windowOpen", windowOpen), () => pageSession.off("Page.javascriptDialogOpening", dialogOpen),
         () => pageSession.off("Page.javascriptDialogClosed", dialogClose), () => pageSession.off("Page.frameStartedLoading", loadingStart),
-        () => pageSession.off("Page.frameStoppedLoading", loadingStop), () => pageSession.off("Inspector.targetCrashed", crashed),
+        () => pageSession.off("Page.frameStoppedLoading", loadingStop), () => pageSession.off("Page.frameNavigated", navigated),
+        () => pageSession.off("Inspector.targetCrashed", crashed),
         () => pageSession.off("Inspector.detached", detached));
       await pageCdp.send("Page.enable");
       return { pageFound: true };
@@ -356,7 +363,9 @@ suite.sequential("Playwright managed Chrome adapter", () => {
       snapshot = await browser.snapshot(tabId, 50); const next = snapshot.elements.find(element => element.name === "Next")!.ref;
       await browser.act(tabId, next, "click"); await browser.waitFor(tabId, { text: "Done", timeoutMs: 3000 });
       await expect(browser.act(tabId, next, "click")).rejects.toMatchObject({ code: "STALE_ELEMENT" });
-      await browser.history(tabId, "back"); await browser.history(tabId, "forward"); await browser.history(tabId, "reload");
+      diagnostics.phase("history_back"); await browser.history(tabId, "back");
+      diagnostics.phase("history_forward"); await browser.history(tabId, "forward");
+      diagnostics.phase("history_reload"); await browser.history(tabId, "reload");
     } catch (error) { failure = error; throw error; }
     finally {
       // Diagnostic failure must never replace the original click/assertion failure.

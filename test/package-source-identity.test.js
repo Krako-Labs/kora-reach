@@ -46,6 +46,7 @@ async function runtimePackageFixture(omit) {
     "bin/kora.js":"// fixture CLI\n","src/core.js":"// fixture core\n",
     "LICENSE":"fixture license\n","NOTICE":"fixture notice\n","README.md":"fixture readme\n",
     "docs/CHATGPT_FIRST_MCP.md":"fixture chat docs\n","docs/VERIFIED_CONTROL_QC.md":"fixture qc docs\n",
+    "docs/BROWSER_TAB_RECOVERY.md":await readFile(new URL("../docs/BROWSER_TAB_RECOVERY.md",import.meta.url),"utf8"),
     "scripts/workspace-policy.mjs":"// fixture policy CLI\n","scripts/access-doctor.mjs":"// fixture diagnostics\n",
     "docs/WORKSPACE_AUTHORIZATION.md":"fixture policy docs\n",
     "scripts/auth-state.mjs":"// fixture auth owner CLI\n","docs/NONINTERACTIVE_AUTH.md":"fixture auth docs\n",
@@ -80,6 +81,10 @@ test("node package archive declares and carries its fixed task access runtime",a
     const report=JSON.parse(f.result.stdout.trim().split("\n").at(-1));
     const manifest=JSON.parse(execFileSync("/usr/bin/tar",["-xOzf",report.archive,"kora-reach-node/BUILD.json"],{encoding:"utf8"}));
     assert.deepEqual(manifest.taskAccessRuntime,taskAccessRuntime);
+    const recoveryDocs=execFileSync("/usr/bin/tar",
+      ["-xOzf",report.archive,"kora-reach-node/docs/BROWSER_TAB_RECOVERY.md"],{encoding:"utf8"});
+    assert.equal(recoveryDocs,await readFile(new URL("../docs/BROWSER_TAB_RECOVERY.md",import.meta.url),"utf8"),
+      "the node archive must preserve the browser recovery guide");
     for (const relative of ["apps/reach-node/src/auth-execution.js", "apps/reach-node/dist/src/auth-execution.js"]) {
       const bytes=execFileSync("/usr/bin/tar",["-xOzf",report.archive,"kora-reach-node/"+relative],{encoding:"utf8"});
       assert.equal(bytes,"// authentication guard fixture\n");

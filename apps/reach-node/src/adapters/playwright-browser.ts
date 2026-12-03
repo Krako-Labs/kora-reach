@@ -14,8 +14,9 @@ import os from "node:os";
 import path from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { ControlError } from "../control-errors.js";
+import { BrowserTabEnumerationError } from "../browser-tab-observation.js";
 import { redactValue, sanitizeOrigin, sanitizeUrl } from "../control-redaction.js";
-import type { BrowserElement, BrowserPort, BrowserSnapshot, BrowserStatus, BrowserTab } from "../ports/browser-port.js";
+import type { BrowserElement, BrowserPort, BrowserSnapshot, BrowserStatus, BrowserTab, BrowserTabFailureCode, UnavailableBrowserTab } from "../ports/browser-port.js";
 
 interface RefRecipe { selector: string; role: string; name: string; filePicker?: true; }
 // Reuse the same structural check when taking a snapshot and immediately before input.
@@ -25,6 +26,12 @@ function opensFilePicker(element: Element): boolean {
 type AriaRole = Parameters<Page["getByRole"]>[0];
 interface RefState { generation: number; documentToken: string; selectors: Map<string, RefRecipe>; }
 interface PendingDialog { type: string; message: string; accept: (text?: string) => Promise<void>; dismiss: () => Promise<void>; }
+
+const TAB_TITLE_TIMEOUT_MS = 1500;
+type TitleRead = { title: string; url?: string } | { error: unknown } | { timedOut: true } | { changed: true };
+interface PendingTitleRead { revision: number; promise: Promise<TitleRead>; }
+type TitleChannel = "utility" | "main";
+type TabRead = { tab: BrowserTab } | { unavailable: UnavailableBrowserTab };
 
 const CHROME_CANDIDATES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -81,10 +88,16 @@ const managedSessionError = () => new ControlError(
   "CDP_UNAVAILABLE", "The saved managed browser identity could not be verified",
 );
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
-const chromeArguments = (profile: string, port: number) => [
+const chromeArguments = (profile: string, port: number, legacy = false) => [
   `--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1",
-  `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "about:blank",
+  `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
+  // Match Playwright's launch default for newly owned Chrome processes.
+  // Existing managed processes retain their exact recorded legacy arguments.
+  ...(legacy ? [] : ["--disable-back-forward-cache"]), "about:blank",
 ];
+const chromeCommands = (identity: Pick<ManagedEndpoint, "executable" | "profile" | "port">) =>
+  [false, true].map(legacy => [identity.executable,
+    ...chromeArguments(identity.profile, identity.port, legacy)].join(" "));
 
 async function profileIdentity(directory: string, create = false) {
   if (create) await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -107,8 +120,8 @@ async function readManagedEndpoint(directory: string): Promise<ManagedEndpoint |
     const record = managedEndpointSchema.parse(JSON.parse(await handle.readFile("utf8")));
     if (record.profile !== profile.profile || record.profileDevice !== profile.profileDevice ||
         record.profileInode !== profile.profileInode || record.uid !== process.geteuid?.() ||
-        !CHROME_CANDIDATES.includes(record.executable) || record.commandSha256 !==
-          digest([record.executable, ...chromeArguments(record.profile, record.port)].join(" "))) throw managedSessionError();
+        !CHROME_CANDIDATES.includes(record.executable) ||
+        !chromeCommands(record).some(command => record.commandSha256 === digest(command))) throw managedSessionError();
     const current = await lstat(file);
     if (current.dev !== info.dev || current.ino !== info.ino || current.size !== info.size ||
         current.mtimeMs !== info.mtimeMs || current.ctimeMs !== info.ctimeMs) throw managedSessionError();
@@ -179,9 +192,8 @@ async function managedProcess(identity: Pick<ManagedEndpoint, "pid" | "port" | "
       "-iTCP:" + identity.port, "-sTCP:LISTEN", "-Fn"], options),
   ]);
   const fields = /^(\d+)\s+([^\r\n]+)$/.exec(metadata.stdout.trim());
-  const expected = [identity.executable, ...chromeArguments(identity.profile, identity.port)].join(" ");
-  if (!fields || Number(fields[1]) !== process.geteuid?.() || executable.stdout.trim() !== identity.executable ||
-      command.stdout.trim() !== expected ||
+  const expected = chromeCommands(identity).find(candidate => candidate === command.stdout.trim());
+  if (!fields || !expected || Number(fields[1]) !== process.geteuid?.() || executable.stdout.trim() !== identity.executable ||
       !sockets.stdout.split("\n").includes("n127.0.0.1:" + identity.port)) throw managedSessionError();
   return { uid: Number(fields[1]), startedAt: fields[2]!, commandSha256: digest(expected) };
 }
@@ -228,6 +240,9 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
   #dialogs = new Map<string, PendingDialog>();
   #dialogWaiters = new Map<string, () => void>();
   #nextTab = 1;
+  #crashedPages = new WeakSet<Page>();
+  #titleReads = { utility: new WeakMap<Page, PendingTitleRead>(), main: new WeakMap<Page, PendingTitleRead>() };
+  #pageRevisions = new WeakMap<Page, number>();
 
   constructor(profileDirectory = PROFILE, private readonly attachPort?: number) {
     this.profileDirectory = profileDirectory;
@@ -322,7 +337,7 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
     }).catch(() => { throw managedSessionError(); });
   }
 
-  async #disconnect(): Promise<void> { this.#browser = undefined; this.#tabs.clear(); this.#refs.clear(); this.#dialogs.clear(); }
+  async #disconnect(): Promise<void> { this.#browser = undefined; this.#tabs.clear(); this.#refs.clear(); this.#dialogs.clear(); this.#dialogWaiters.clear(); this.#titleReads = { utility: new WeakMap(), main: new WeakMap() }; }
 
   #rebuildTabs(): void {
     this.#tabs.clear();
@@ -332,10 +347,19 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
 
   #admitPage(page: Page): string {
     let id = this.#pageIds.get(page);
+    const admitted = id !== undefined;
     if (!id) { id = `tab-${this.#nextTab++}`; this.#pageIds.set(page, id); }
     this.#tabs.set(id, page);
-    page.on("close", () => { this.#tabs.delete(id!); this.#refs.delete(id!); this.#dialogs.delete(id!); });
-    page.on("framenavigated", frame => { if (frame === page.mainFrame()) this.#refs.delete(id!); });
+    if (admitted) return id;
+    const invalidate = () => { this.#refs.delete(id!); this.#dialogs.delete(id!); this.#dialogWaiters.delete(id!); };
+    page.on("close", () => { this.#tabs.delete(id!); invalidate(); });
+    page.on("crash", () => { this.#crashedPages.add(page); invalidate(); });
+    page.on("framenavigated", frame => {
+      if (frame === page.mainFrame()) {
+        this.#pageRevisions.set(page, (this.#pageRevisions.get(page) ?? 0) + 1);
+        this.#crashedPages.delete(page); invalidate();
+      }
+    });
     page.on("dialog", dialog => {
       this.#dialogs.set(id!, { type: dialog.type(), message: dialog.message(), accept: text => dialog.accept(text), dismiss: () => dialog.dismiss() });
       this.#dialogWaiters.get(id!)?.(); this.#dialogWaiters.delete(id!);
@@ -378,7 +402,7 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
   async status(): Promise<BrowserStatus> {
     const connected = Boolean(this.#browser?.isConnected());
     const managed = Boolean(this.#child || this.#managed);
-    return { running: managed || connected, connected, managed, profileDirectory: this.profileDirectory, tabs: connected ? this.#tabs.size : 0 };
+    return { running: managed || connected, connected, managed, profileDirectory: this.profileDirectory, tabs: connected ? this.#tabs.size : 0, tabCountKind: "tracked" };
   }
 
   async stop(terminateManagedBrowser: boolean): Promise<BrowserStatus> {
@@ -405,10 +429,120 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
 
   async close(): Promise<void> { await this.stop(false); }
 
+
+  #readTitle(page: Page, revision: number, channel: TitleChannel, deadline: number): Promise<TitleRead> {
+    const cache = this.#titleReads[channel];
+    let pending = cache.get(page);
+    if (!pending) {
+      let complete!: (value: TitleRead) => void;
+      pending = { revision, promise: new Promise<TitleRead>(resolve => { complete = resolve; }) };
+      cache.set(page, pending);
+      const current = pending;
+      const timer = setTimeout(() => complete({ timedOut: true }), Math.max(0, deadline - performance.now()));
+      // One actual request and one completion chain per page and channel.
+      // A timed-out result stays cached until that underlying request settles.
+      void Promise.resolve().then(async (): Promise<TitleRead> => {
+        const observed = channel === "utility" ? { title: await page.title() } :
+          await page.evaluate(() => ({ title: document.title, url: location.href }));
+        if (!observed || typeof observed.title !== "string" ||
+            (channel === "main" && (!("url" in observed) || typeof observed.url !== "string"))) {
+          return { error: new Error("Invalid title observation") };
+        }
+        return observed;
+      }).catch(error => ({ error })).then(result => {
+        if ("error" in result && result.error instanceof Error && /target crashed|page crashed/i.test(result.error.message) &&
+            revision === (this.#pageRevisions.get(page) ?? 0)) this.#crashedPages.add(page);
+        clearTimeout(timer); complete(result);
+        if (cache.get(page) === current) cache.delete(page);
+      });
+    }
+    // An old unresolved channel cannot supply metadata for a new document, but
+    // it must not block a different channel from observing that new document.
+    return pending.revision === revision ? pending.promise : Promise.resolve({ changed: true });
+  }
+
+  async #readTab(page: Page, id: string, browser: Browser): Promise<TabRead> {
+    let metadata: BrowserTab | undefined;
+    const revision = this.#pageRevisions.get(page) ?? 0;
+    const deadline = performance.now() + TAB_TITLE_TIMEOUT_MS;
+    const unavailable = (code: BrowserTabFailureCode): TabRead => ({
+      unavailable: { id, ...(metadata && code !== "TAB_CHANGED" && revision === (this.#pageRevisions.get(page) ?? 0) ? { origin: metadata.origin,
+        ...(/^https?:/.test(metadata.url) ? { url: metadata.url.split(/[?#]/, 1)[0] } : {}) } : {}), code },
+    });
+    const state = (): BrowserTabFailureCode | undefined =>
+      !browser.isConnected() || this.#browser !== browser ? "BROWSER_DISCONNECTED" :
+      page.isClosed() ? "TAB_CLOSED" : this.#crashedPages.has(page) ? "TAB_CRASHED" : undefined;
+    try {
+      metadata = tab(page, id);
+      const initial = state();
+      if (initial) return unavailable(initial);
+      const documentUrl = page.url();
+      // Both read-only worlds share one deadline. A working channel may recover
+      // metadata without another navigation, connection or mutation.
+      const observations = (["utility", "main"] as const).map(channel =>
+        this.#readTitle(page, revision, channel, deadline).then(read => {
+          if ("title" in read) {
+            if (read.url !== undefined && read.url !== documentUrl) throw { changed: true };
+            return read;
+          }
+          throw read;
+        }));
+      let read: TitleRead;
+      try { read = await Promise.any(observations); }
+      catch (error) {
+        const failures = error instanceof AggregateError ? error.errors as TitleRead[] : [{ error }];
+        read = failures.find(failure => "changed" in failure) ??
+          failures.find(failure => "timedOut" in failure) ?? failures[0]!;
+      }
+      const changed = state();
+      if (changed) return unavailable(changed);
+      if (revision !== (this.#pageRevisions.get(page) ?? 0)) return unavailable("TAB_CHANGED");
+      if ("changed" in read) return unavailable("TAB_CHANGED");
+      if ("timedOut" in read) return unavailable("TAB_TITLE_TIMEOUT");
+      if ("error" in read) {
+        // Raw Playwright errors can contain page URLs and user data. Publish only
+        // fixed failure codes; never echo the exception into MCP or audit output.
+        if (read.error instanceof Error && /target crashed|page crashed/i.test(read.error.message)) {
+          this.#crashedPages.add(page);
+          return unavailable("TAB_CRASHED");
+        }
+        return unavailable("TAB_OBSERVATION_FAILED");
+      }
+      return { tab: { ...tab(page, id), title: read.title } };
+    } catch {
+      return unavailable(state() ?? "TAB_OBSERVATION_FAILED");
+    }
+  }
+
   async listTabs(): Promise<BrowserTab[]> {
-    const connected = await this.#ensureConnected();
-    for (const context of connected.contexts()) for (const page of context.pages()) if (!this.#pageIds.has(page)) this.#admitPage(page);
-    return Promise.all([...this.#tabs].map(async ([id, page]) => ({ ...tab(page, id), title: await page.title() })));
+    const browser = await this.#ensureConnected();
+    for (const context of browser.contexts()) for (const page of context.pages()) if (!this.#pageIds.has(page)) this.#admitPage(page);
+    const entries = [...this.#tabs].map(([id, page]) => ({
+      id, page, revision: this.#pageRevisions.get(page) ?? 0,
+    }));
+    const rows = await Promise.all(entries.map(({ id, page }) => this.#readTab(page, id, browser)));
+    const connected = browser.isConnected() && this.#browser === browser;
+    const tabs: BrowserTab[] = [];
+    const unavailable: UnavailableBrowserTab[] = [];
+    for (const [index, row] of rows.entries()) {
+      const { id, page, revision } = entries[index]!;
+      // An earlier row can change while another tab is still being observed.
+      // Recheck local lifecycle state without another CDP request.
+      if (revision !== (this.#pageRevisions.get(page) ?? 0)) {
+        unavailable.push({ id, code: "TAB_CHANGED" });
+      } else if ("unavailable" in row) {
+        unavailable.push(row.unavailable);
+      } else {
+        const code = !connected ? "BROWSER_DISCONNECTED" : page.isClosed() ? "TAB_CLOSED" :
+          this.#crashedPages.has(page) ? "TAB_CRASHED" : undefined;
+        if (code) unavailable.push({ id, code });
+        else tabs.push(row.tab);
+      }
+    }
+    if (unavailable.length || !connected) throw new BrowserTabEnumerationError({
+      tabs, unavailable, connected, complete: false, trackedTabs: entries.length, observedAt: new Date().toISOString(),
+    });
+    return tabs;
   }
 
   async observeGoalPage(tabId: string, action: GoalBrowserAction) {
@@ -419,7 +553,15 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
     return reconcileGoalPage(await this.#page(tabId), action, claim, authorize);
   }
 
-  async getTab(tabId: string): Promise<BrowserTab> { const page = await this.#page(tabId); return { ...tab(page, tabId), title: await page.title() }; }
+  async getTab(tabId: string): Promise<BrowserTab> {
+    const page = await this.#page(tabId), browser = this.#browser;
+    if (!browser) throw new ControlError("CDP_UNAVAILABLE", "The browser disconnected before the tab could be observed.");
+    const result = await this.#readTab(page, tabId, browser);
+    if ("unavailable" in result) throw new ControlError("TAB_UNAVAILABLE",
+      "The tab could not be observed. Use a verified independent tab; do not repeat a mutation without checking its result.",
+      { tab: result.unavailable });
+    return result.tab;
+  }
 
   async snapshot(tabId: string, maxElements: number): Promise<BrowserSnapshot> {
     const page = await this.#page(tabId);
@@ -543,7 +685,9 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
 
   async history(tabId: string, action: "back" | "forward" | "reload"): Promise<BrowserTab> {
     const page = await this.#page(tabId);
-    try { if (action === "back") await page.goBack({ timeout: 15_000, waitUntil: "commit" }); else if (action === "forward") await page.goForward({ timeout: 15_000, waitUntil: "commit" }); else await page.reload({ timeout: 15_000, waitUntil: "commit" }); } catch (error) { timeoutError(error, true); }
+    // A committed navigation may still be parsing. Use its existing navigation
+    // budget for document readiness before starting the bounded title read.
+    try { if (action === "back") await page.goBack({ timeout: 15_000, waitUntil: "domcontentloaded" }); else if (action === "forward") await page.goForward({ timeout: 15_000, waitUntil: "domcontentloaded" }); else await page.reload({ timeout: 15_000, waitUntil: "domcontentloaded" }); } catch (error) { timeoutError(error, true); }
     return this.getTab(tabId);
   }
 

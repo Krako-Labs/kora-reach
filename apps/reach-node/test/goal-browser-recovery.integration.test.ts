@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as infra from "../src/goal-infra-recovery.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { BrowserTabEnumerationError } from "../src/browser-tab-observation.js";
 import { PlaywrightBrowserAdapter } from "../src/adapters/playwright-browser.js";
 import { loadConfig } from "../src/config.js";
 import { createServices } from "../src/mcp-server.js";
@@ -251,4 +252,48 @@ suite.sequential("KR-GOAL-002 authorized browser sessions", () => {
     expect((await goal({goalId:randomUUID(),steps:action("browser_apply","not-enrolled")})).status).toBe("incomplete");
     expect(writes.get("boundary")).toBeUndefined();
   });
+  // Value: protects=partial inventory cannot prove target uniqueness, while an
+  // unrelated failed tab cannot stop approved work; fails_when=consumers discard
+  // incomplete metadata; why_new=earlier cases model whole-route failures only;
+  // seam=none; no_claim=the unavailable row is synthetic, the settings save is real Chrome.
+  it("keeps an uncertain matching tab pending and resumes an independent settings save once", async () => {
+    targets["partial"]={...targets["next"],sourceUrl:origin+"/partial",submitUrl:origin+"/save/partial"};
+    await enroll(); await goto("partial");
+    const tabs = await chrome.listTabs(), goalId = randomUUID();
+    const listing = vi.spyOn(chrome,"listTabs").mockRejectedValue(new BrowserTabEnumerationError({
+      tabs, unavailable:[{id:"unobserved",code:"TAB_CHANGED"}], connected:true, complete:false,
+      trackedTabs:tabs.length+1, observedAt:new Date().toISOString(),
+    }));
+    const reconcile = vi.spyOn(chrome,"reconcileGoalPage");
+    try {
+      const initial=await goal({goalId,steps:action("browser_apply","partial")});
+      expect(initial.steps[0]).toMatchObject({state:"pending",code:"browser_tabs_incomplete"});
+      expect(initial.humanSteps).toHaveLength(0);
+      expect(reconcile).not.toHaveBeenCalled(); expect(writes.get("partial")??0).toBe(0);
+      listing.mockRejectedValue(new BrowserTabEnumerationError({
+        tabs, unavailable:[{id:"unobserved",code:"TAB_CRASHED",url:origin+"/unrelated",origin}],
+        connected:true,complete:false,trackedTabs:tabs.length+1,observedAt:new Date().toISOString(),
+      }));
+      expect((await goal({goalId})).status).toBe("verified");
+      expect(reconcile).toHaveBeenCalledTimes(1); expect(writes.get("partial")).toBe(1);
+    } finally { listing.mockRestore(); reconcile.mockRestore(); }
+  });
+
+  it("keeps read-only goal checks incomplete when an unavailable page can be the source or destination", async () => {
+    await goto("nav");
+    const tabs = await chrome.listTabs(), goalId = randomUUID();
+    const listing = vi.spyOn(chrome,"listTabs").mockRejectedValue(new BrowserTabEnumerationError({
+      tabs, unavailable:[{id:"unobserved",code:"TAB_CRASHED",url:origin+"/destination",origin}],
+      connected:true,complete:false,trackedTabs:tabs.length+1,observedAt:new Date().toISOString(),
+    }));
+    const beforeClicks = offscreenClicks;
+    try {
+      expect((await goal({goalId,steps:action("browser_observe","nav")})).steps[0])
+        .toMatchObject({state:"pending",code:"browser_tabs_incomplete"});
+      const checked=await rpc.callTool({name:"reach_goal_check",arguments:{goalId}});
+      expect(checked.structuredContent).toMatchObject({status:"incomplete",steps:[{code:"browser_tabs_incomplete"}]});
+      expect(offscreenClicks).toBe(beforeClicks);
+    } finally { listing.mockRestore(); }
+  });
+
 });

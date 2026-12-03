@@ -249,6 +249,7 @@ Repeat the same copy command after an interruption. Reach reuses the job and ver
 - [ChatGPT MCP architecture and setup](docs/CHATGPT_FIRST_MCP.md)
 - [Workspace authorization, recovery and safe upgrades](docs/WORKSPACE_AUTHORIZATION.md)
 - [Resume a partially blocked goal on the same device (source preview)](docs/GOAL_RECOVERY.md)
+- [Partial browser tab results and safe recovery (source preview)](docs/BROWSER_TAB_RECOVERY.md)
 - [Mac installation and permissions](docs/PHASE_A_INSTALL.md)
 - [Linux installation, diagnostics and package verification](docs/LINUX_SETUP.md)
 - [Verified control QC and remaining gaps](docs/VERIFIED_CONTROL_QC.md)
