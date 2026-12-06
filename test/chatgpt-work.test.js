@@ -31,6 +31,7 @@ test("the web probe recovers from a brief DNS or gateway outage at the same URL"
     if (attempts.length === 3) return { status: 200, data: { resource: endpoint, authorization_servers: [origin + "/"] } };
     return { status: 403 }; // The next stage is a permanent failure; do not repeat it.
   }, 200, async ms => { delays.push(ms); });
+  // pregate-literal: timeout=1500 asserts the HTTP retry schedule [500, 1500] from scripts/chatgpt-work.mjs, not CDP connection.
   assert.deepEqual(delays, [500, 1500]);
   assert.equal(new Set(attempts.slice(0, 3)).size, 1);
   assert.equal(attempts.length, 4);

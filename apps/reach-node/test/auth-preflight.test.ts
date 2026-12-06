@@ -282,6 +282,7 @@ describe("authentication evidence classification and actual bounded subprocess",
       root, buildNonInteractiveEnvironment({ PATH: "/usr/bin:/bin" }), 2000);
     expect(result.cleanupVerified).toBe(true);
     expect(probes).toBeGreaterThanOrEqual(4);
+    // pregate-literal: timeout=1500 bounds passive auth-process cleanup after group disappearance; independent of the browser CDP connect timeout.
     expect(Date.now() - started).toBeLessThan(1500);
     expect(signal.mock.calls.filter(([, kind]) => kind !== 0)).toHaveLength(0);
   });
@@ -294,6 +295,7 @@ describe("authentication evidence classification and actual bounded subprocess",
     const started = Date.now();
     const result = await runAuthCommand(process.execPath, ["-e", "process.exit(0)"],
       root, buildNonInteractiveEnvironment({ PATH: "/usr/bin:/bin" }), 2000);
+    // pregate-literal: timeout=1500 bounds an unverified auth-process cleanup observation; independent of the browser CDP connect timeout.
     expect(Date.now() - started).toBeLessThan(1500);
     expect(result.cleanupVerified).toBe(false);
     expect(classifyAuthResult(result)).toMatchObject({ code: "AUTH_UNKNOWN", readVerified: false });
@@ -307,6 +309,7 @@ describe("authentication evidence classification and actual bounded subprocess",
     const started = Date.now();
     const result = await runAuthCommand(process.execPath, ["-e", code],
       root, buildNonInteractiveEnvironment({ PATH: "/usr/bin:/bin" }), 100);
+    // pregate-literal: timeout=1500 bounds auth pipe-holder observation after a 100 ms process deadline; independent of browser connection.
     expect(Date.now() - started).toBeLessThan(1500);
     expect(result.cleanupVerified).toBe(false);
     expect(classifyAuthResult(result)).toMatchObject({ code: "AUTH_UNKNOWN", readVerified: false });
@@ -317,6 +320,7 @@ describe("authentication evidence classification and actual bounded subprocess",
     const started = Date.now();
     const result = await runAuthCommand(process.execPath, ["-e", "setInterval(() => {}, 1000)"],
       root, buildNonInteractiveEnvironment({ PATH: "/usr/bin:/bin" }), 100);
+    // pregate-literal: timeout=1500 bounds termination and cleanup of the owned auth process; independent of browser connection.
     expect(Date.now() - started).toBeLessThan(1500);
     expect(result.timedOut).toBe(true);
     expect(result.cleanupVerified).toBe(true);

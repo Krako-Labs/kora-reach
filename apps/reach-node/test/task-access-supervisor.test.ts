@@ -8,8 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { WorkspacePolicy } from "../src/workspace-policy.js";
 import { FileService } from "../src/file-service.js";
-import { inspectIsolatedTaskAccess, taskAccessProbeStatus, closeTaskAccessProbes } from "../src/task-access-isolation.js";
-import { taskAccessWorkerRequestSchema, type TaskAccessWorkerRequest } from "../src/task-access-protocol.js";
+import { inspectIsolatedTaskAccess, inspectIsolatedArtifactSnapshot, closeArtifactSnapshotProbes, taskAccessProbeStatus, closeTaskAccessProbes } from "../src/task-access-isolation.js";
+import { taskAccessWorkerRequestSchema, ARTIFACT_SNAPSHOT_OUTPUT_BYTES, type TaskAccessWorkerRequest } from "../src/task-access-protocol.js";
 
 vi.mock("node:child_process", async importOriginal => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -190,8 +190,42 @@ describe("task access supervisor lifetime boundaries", () => {
   it("rejects unknown worker context and path/config overrides before execution", () => {
     expect(() => taskAccessWorkerRequestSchema.parse({ version: 1, nonce: "invalid", context: {
       defaultCwd: "/fixture", reachStateDirectory: "/fixture/state", oauthStateFile: "/fixture/oauth",
-      authToken: "not-allowed", workerPath: "/untrusted",
+      authToken: "test-secret", workerPath: "/untrusted",
     }, policy: null, task: { operation: "list_directory", path: "/fixture" } })).toThrow();
     expect(spawnSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("private artifact supervisor bounds", () => {
+  it.each(["traversal", "absolute", "oversized"])("rejects %s snapshot output and reaps its child", async variant => {
+    const f = await fixture();
+    const pending = inspectIsolatedArtifactSnapshot(f.config, f.files,
+      { operation: "artifact_scan", path: f.workspace, ignoredRoot: path.join(f.root, "state") }, {});
+    await vi.advanceTimersByTimeAsync(0);
+    const child = children[0]!;
+    const response = { version: 1, nonce: child.request().nonce, result: {
+      operation: "artifact_scan", policy: "admitted", observation: "artifact_metadata_snapshot",
+      operationVerified: false, state: "observed", reason: "snapshot_complete", coverage: "complete",
+      entries: [{ relativePath: variant === "absolute" ? f.workspace : "../outside.txt", modifiedMs: 1, size: 1 }],
+    } };
+    child.stdout.write(variant === "oversized" ? "x".repeat(ARTIFACT_SNAPSHOT_OUTPUT_BYTES + 1) : JSON.stringify(response));
+    child.close();
+    expect(await pending).toMatchObject({ complete: false, entries: [], reason: "probe_output_rejected", childCleanupVerified: true });
+    expect(taskAccessProbeStatus(f.files)).toEqual({ active: 0, queued: 0, unreaped: 0 });
+  });
+
+  it("closes an artifact owner before the first queue turn without closing the diagnostic service", async () => {
+    const f = await fixture(), owner = {};
+    const snapshot = inspectIsolatedArtifactSnapshot(f.config, f.files,
+      { operation: "artifact_scan", path: f.workspace, ignoredRoot: path.join(f.root, "state") }, owner);
+    await closeArtifactSnapshotProbes(f.files, owner);
+    expect(await snapshot).toMatchObject({ complete: false, reason: "probe_service_closing" });
+    expect(spawnSpy).not.toHaveBeenCalled();
+    const diagnostic = inspectIsolatedTaskAccess(f.config, f.files, { operation: "list_directory", path: f.workspace });
+    await vi.advanceTimersByTimeAsync(0);
+    const child = children[0]!;
+    child.stdout.write(JSON.stringify(child.response()));
+    child.close();
+    expect(await diagnostic).toMatchObject({ state: "observed", childCleanupVerified: true });
   });
 });

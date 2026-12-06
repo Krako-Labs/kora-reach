@@ -86,6 +86,36 @@ After restarting Reach, check `GET /api/reach/jobs/<id>` for the same run ID
 and attached or terminal status. Existing shell sessions cannot be converted
 in place. This procedure covers a Reach service restart on the same computer.
 
+<br />
+
+### Read job completion and file discovery separately
+
+A job's terminal status comes from its durable runner result. Reach persists
+that result before it searches the workspace for changed files. A slow or
+blocked directory scan does not delay the verified exit code or other jobs.
+
+The separate `artifactDiscovery.state` field describes automatic file comparison:
+
+| State | Meaning |
+| --- | --- |
+| `pending` | Discovery is still in progress. A terminal job can have this state. |
+| `available` | The latest metadata scan completed against a complete baseline. The artifact list may be empty. |
+| `unavailable` | A baseline, scan, policy check, or worker cleanup could not be verified. This does not change the command's terminal status. |
+
+Reach scans metadata in its existing isolated read-only worker, with a
+3-second deadline and a bounded wait for worker cleanup. Cleanup is verified
+only after the child and its owned process group have exited; unverified
+cleanup keeps its capacity slot reserved. Each scan covers at most 5,000
+directory entries and 2 MiB of metadata. Public access diagnostics retain their 8 KiB
+output limit. Preparation runs outside the job queue; the current execution
+policy, working directory and process capacity are checked again before launch.
+
+An incomplete or older unmarked baseline cannot classify files as newly
+created. Files listed by an earlier completed scan may remain visible when a
+later scan is unavailable. File discovery is metadata comparison, not proof
+that a command caused a change or met a Goal's acceptance criteria. Verify
+the expected output separately. Restart recovery never reruns the command.
+
 ## Continue a browser or Mac window task
 
 Ask ChatGPT to find an existing tab or window and describe an observable outcome, such as a downloaded document containing a specific heading. Reach can also verify a known SHA-256 digest. The operator can restrict files to an approved workspace.

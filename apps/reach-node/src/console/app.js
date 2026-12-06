@@ -211,7 +211,7 @@ async function renderSelected() {
 function renderArtifacts(job) {
   $("#artifact-count").textContent = job.artifacts.length;
   artifactList.render(job.artifacts, state.selectedArtifactId, job.status === "running",
-    state.selectedNodeId + ":" + job.id);
+    state.selectedNodeId + ":" + job.id, job.artifactDiscovery?.state, job.contentAccess);
 }
 
 function inlineMarkdown(value) {

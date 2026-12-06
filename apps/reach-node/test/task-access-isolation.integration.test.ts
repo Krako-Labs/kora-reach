@@ -12,6 +12,7 @@ import { policyRevision } from "../src/workspace-policy-storage.js";
 import { inspectIsolatedTaskAccess, closeTaskAccessProbes, taskAccessProbeStatus,
   taskAccessWorkerCommand, taskAccessWorkerEnvironment } from "../src/task-access-isolation.js";
 import { observeTaskAccess } from "../src/task-access-worker.js";
+import { taskAccessSchema } from "../src/task-access.js";
 import { taskAccessWorkerRequestSchema } from "../src/task-access-protocol.js";
 import { randomUUID } from "node:crypto";
 
@@ -158,7 +159,7 @@ describe("isolated read-only task access", () => {
       expectedRevision: policyRevision(before) });
     expect(() => childPolicy.readOnlyProbeSeed()).toThrow(PolicyDenied);
     expect(await observeTaskAccess(request)).toMatchObject({ state: "blocked", code: "POLICY_CHANGED", operationVerified: false });
-    expect(await inspectIsolatedTaskAccess(f.config, f.files, request.task))
+    expect(await inspectIsolatedTaskAccess(f.config, f.files, taskAccessSchema.parse(request.task)))
       .toMatchObject({ state: "blocked", scopeReason: "outside_workspace" });
   });
 

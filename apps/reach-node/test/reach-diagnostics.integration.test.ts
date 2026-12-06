@@ -100,6 +100,12 @@ describe("diagnosis over authenticated HTTP", () => {
       await expect.poll(async () => (await (await api("/diagnostics")).json()).diagnostics.conclusion, { timeout: 5000 }).toBe("terminal_verified");
       expect(await readFile(path.join(f.workspace, "count"), "utf8")).toBe("once");
       await expect.poll(async () => (await (await api("")).json()).job.status, { timeout: 5000 }).toBe("stopped");
+      // The read-only comparison starts after the owner's final artifact write.
+      await expect.poll(async () => {
+        const state = JSON.parse(await readFile(path.join(f.state, "jobs.json"), "utf8"));
+        return state.jobs.find((job: { id: string }) => job.id === id);
+      }, { timeout: 5000 }).toMatchObject({ status: "stopped", recovery: "terminal",
+        artifactDiscovery: { state: "available" } });
       const before = await snapshot(f.state);
       expect(await (await api("/diagnostics")).json()).toMatchObject({ diagnostics: { terminal: { status: "stopped" } } });
       expect(await snapshot(f.state)).toEqual(before);
