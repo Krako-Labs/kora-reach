@@ -5,6 +5,8 @@ import { workspacePolicyProbeSeedSchema } from "./workspace-policy.js";
 
 export const TASK_ACCESS_REQUEST_BYTES = 384 * 1024;
 export const TASK_ACCESS_OUTPUT_BYTES = 8 * 1024;
+export const ARTIFACT_SNAPSHOT_OUTPUT_BYTES = 2 * 1024 * 1024;
+export const ARTIFACT_SNAPSHOT_MAX_ENTRIES = 5_000;
 export const TASK_ACCESS_DEADLINE_MS = 3_000;
 export const TASK_ACCESS_KILL_GRACE_MS = 200;
 export const TASK_ACCESS_REAP_GRACE_MS = 600;
@@ -20,15 +22,22 @@ export const taskAccessContextSchema = z.object({
   oauthStateFile: absolutePath,
 }).strict();
 
+// This operation is private to job artifact discovery. It is never part of the
+// public taskAccessSchema or a caller-selected executable/worker interface.
+export const artifactSnapshotTaskSchema = z.object({
+  operation: z.literal("artifact_scan"), path: absolutePath, ignoredRoot: absolutePath,
+}).strict();
+export type ArtifactSnapshotTask = z.infer<typeof artifactSnapshotTaskSchema>;
 export const taskAccessWorkerRequestSchema = z.object({
   version: z.literal(1),
   nonce: z.uuid(),
   context: taskAccessContextSchema,
   policy: workspacePolicyProbeSeedSchema,
-  task: taskAccessSchema,
+  task: z.union([taskAccessSchema, artifactSnapshotTaskSchema]),
 }).strict();
 export type TaskAccessWorkerRequest = z.infer<typeof taskAccessWorkerRequestSchema>;
 export type TaskAccess = z.infer<typeof taskAccessSchema>;
+export type IsolatedReadTask = TaskAccessWorkerRequest["task"];
 
 const policyCode = z.enum(["WORKSPACE_DENIED", "POLICY_CHANGED", "WORKSPACE_ISOLATION_UNAVAILABLE", "AUDIT_UNAVAILABLE"]);
 const scopeReason = z.enum(["outside_workspace", "execution_disabled", "root_unavailable",
@@ -70,10 +79,28 @@ export const taskAccessObservationSchema = z.object({
 }).strict();
 export type TaskAccessObservation = z.infer<typeof taskAccessObservationSchema>;
 
+const relativePath = z.string().min(1).max(4096).refine(value =>
+  !path.isAbsolute(value) && !value.includes("\0") && !value.split(/[\\/]/).some(part => part === ".." || part === "."));
+export const artifactSnapshotEntrySchema = z.object({
+  relativePath, modifiedMs: z.number().finite(), size: z.number().finite().nonnegative(),
+}).strict();
+export type ArtifactSnapshotEntry = z.infer<typeof artifactSnapshotEntrySchema>;
+export const artifactSnapshotObservationSchema = z.object({
+  operation: z.literal("artifact_scan"),
+  policy: z.enum(["not_checked", "admitted", "denied"]),
+  observation: z.literal("artifact_metadata_snapshot"), operationVerified: z.literal(false),
+  state: z.enum(["observed", "blocked", "unknown"]),
+  reason: z.enum(["snapshot_complete", "snapshot_partial", "snapshot_limit", "probe_failed", ...policyCode.options]),
+  coverage: z.enum(["complete", "partial", "unavailable"]),
+  entries: z.array(artifactSnapshotEntrySchema).max(ARTIFACT_SNAPSHOT_MAX_ENTRIES),
+  code: policyCode.optional(), scopeReason: scopeReason.optional(),
+}).strict();
+export type ArtifactSnapshotObservation = z.infer<typeof artifactSnapshotObservationSchema>;
+
 export const taskAccessWorkerResponseSchema = z.object({
   version: z.literal(1),
   nonce: z.uuid(),
-  result: taskAccessObservationSchema,
+  result: z.union([taskAccessObservationSchema, artifactSnapshotObservationSchema]),
 }).strict();
 
 export function safeTaskAccessObservation(value: Record<string, unknown>): TaskAccessObservation {

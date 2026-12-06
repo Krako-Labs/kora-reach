@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as infra from "../src/goal-infra-recovery.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { BrowserTabEnumerationError } from "../src/browser-tab-observation.js";
+import { BrowserTabEnumerationError, observeBrowserTabs } from "../src/browser-tab-observation.js";
 import { PlaywrightBrowserAdapter } from "../src/adapters/playwright-browser.js";
 import { loadConfig } from "../src/config.js";
 import { createServices } from "../src/mcp-server.js";
@@ -214,7 +214,15 @@ suite.sequential("KR-GOAL-002 authorized browser sessions", () => {
     const before=await chrome.snapshot(tab,50);
     expect(before.elements.some(e=>e.name==="Fixture sign in")).toBe(true);
     await chrome.act(tab,before.elements.find(e=>e.name==="Sign in elsewhere")!.ref,"click",undefined,origin);
-    for(let n=0;n<20 && !(await chrome.listTabs()).some(t=>t.url===origin+"/second-login");n++) await new Promise(resolve=>setTimeout(resolve,50));
+    // A new popup can report a partial inventory while its document settles.
+    // Keep the existing 20 observations and 50 ms interval; click only once.
+    let loginObserved = false;
+    for (let n = 0; n < 20; n++) {
+      const observation = await observeBrowserTabs(chrome);
+      if (observation.tabs.some(t => t.url === origin + "/second-login")) { loginObserved = true; break; }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    expect(loginObserved).toBe(true);
     expect((await chrome.snapshot(tab,50)).elements.some(e=>e.name==="Fixture sign in")).toBe(true);
     const result=await goal({goalId:randomUUID(),steps:action("browser_apply","other-tab")});
     expect(result.status,JSON.stringify(result.steps)).toBe("verified");expect(result.humanSteps).toHaveLength(0);

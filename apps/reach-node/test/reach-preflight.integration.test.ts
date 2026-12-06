@@ -45,7 +45,7 @@ async function fixture(
         : { version: 2, mode, roots: [workspace], allowExecution }), { mode: 0o600 });
       const config = loadConfig({ KRAKO_REACH_PROFILE: "desktop",
         MCP_HOST: "127.0.0.1",
-        MCP_AUTH_TOKEN: "preflight-fixture-only",
+        MCP_AUTH_TOKEN: "preflight-test-token",
         MCP_DEFAULT_CWD: workspace,
         KRAKO_REACH_POLICY_FILE: policyFile,
         KRAKO_REACH_STATE_DIR: path.join(root, "reach-state"),
@@ -79,7 +79,7 @@ async function fixture(
       const client = new Client({ name: "reach-preflight-test", version: "1" });
       owned.client = client;
       const transport = new StreamableHTTPClientTransport(endpoint, {
-        requestInit: { headers: { authorization: "Bearer preflight-fixture-only" } },
+        requestInit: { headers: { authorization: "Bearer preflight-test-token" } },
       });
       await client.connect(transport);
       const call = async (args: Record<string, unknown> = {}) => {
@@ -108,7 +108,7 @@ describe("Reach-first read-only capability preflight", () => {
     expect(installed.upgradeReady).toBe(false);
     expect(["blocked", "not_verified", "unsupported"]).toContain(installed.state);
     expect(JSON.stringify(result)).not.toContain(f.root);
-    expect(JSON.stringify(result)).not.toContain("preflight-fixture-only");
+    expect(JSON.stringify(result)).not.toContain("preflight-test-token");
     expect(f.browserStart).not.toHaveBeenCalled();
   });
 
@@ -166,7 +166,7 @@ describe("Reach-first read-only capability preflight", () => {
     const health = await (await fetch(new URL("/health", f.endpoint))).json();
     expect(health).toMatchObject({ version: "0.5.0", nodePackageVersion: "0.2.0" });
     expect(JSON.stringify(result)).not.toContain(f.root);
-    expect(JSON.stringify(result)).not.toContain("preflight-fixture-only");
+    expect(JSON.stringify(result)).not.toContain("preflight-test-token");
   });
 
   it("preserves full access semantics and probes macOS grants only when explicitly requested", async () => {
@@ -498,7 +498,7 @@ describe("explicit workspace policy diagnostics", () => {
         humanUserVerified: false, ownerAdministrationGranted: false },
       ownerManagement: { remoteGrantToolAvailable: false },
     });
-    expect(JSON.stringify(data)).not.toContain("preflight-fixture-only");
+    expect(JSON.stringify(data)).not.toContain("preflight-test-token");
     const second = await f.client.callTool({ name: "reach_workspace_policy", arguments: {} });
     expect((second.structuredContent as Record<string, unknown>).principal).toEqual(data.principal);
     const response = await fetch(f.endpoint, {

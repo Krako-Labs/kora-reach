@@ -168,6 +168,7 @@ async function popupDiagnostics(owned: Browser | undefined, origin: string,
         await mkdir(directory, { recursive: true, mode: 0o700 });
         if (error && page && ownUrl(page.url())) {
           stage = "failure_screenshot";
+          // pregate-literal: timeout=1500 bounds diagnostic screenshot observation; the screenshot itself has a separate 1200 ms timeout.
           const result = await diagnosticRead(() => page.screenshot({ type: "png", timeout: 1200, fullPage: false }), 1500);
           if (result.status === "observed" && result.value.length <= 2 * 1024 * 1024) {
             const file = path.join(directory, stem + ".png");

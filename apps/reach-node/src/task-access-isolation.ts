@@ -13,7 +13,8 @@ import {
   TASK_ACCESS_REQUEST_BYTES, TASK_ACCESS_OUTPUT_BYTES, TASK_ACCESS_DEADLINE_MS,
   TASK_ACCESS_KILL_GRACE_MS, TASK_ACCESS_REAP_GRACE_MS, TASK_ACCESS_MAX_CHILDREN,
   TASK_ACCESS_MAX_QUEUED, taskAccessWorkerRequestSchema, taskAccessWorkerResponseSchema,
-  type TaskAccess, type TaskAccessWorkerRequest,
+  ARTIFACT_SNAPSHOT_OUTPUT_BYTES, artifactSnapshotObservationSchema,
+  type TaskAccess, type IsolatedReadTask, type ArtifactSnapshotTask, type ArtifactSnapshotEntry, type TaskAccessWorkerRequest,
 } from "./task-access-protocol.js";
 
 type Observation = Record<string, unknown>;
@@ -22,6 +23,7 @@ interface Probe {
   key: string;
   request: TaskAccessWorkerRequest;
   auth?: VerifiedRequestAuth;
+  artifactOwner?: object;
   result: Promise<Observation>;
   resolve: (value: Observation) => void;
   closed: Promise<void>;
@@ -43,6 +45,9 @@ const pending = new WeakMap<FileService, Map<string, Probe>>();
 const closedServices = new WeakSet<FileService>();
 const active = new Set<Probe>();
 const queue: Probe[] = [];
+const artifactOwnerKeys = new WeakMap<object, string>();
+const closedArtifactOwners = new WeakSet<object>();
+const outputLimit = (task: IsolatedReadTask) => task.operation === "artifact_scan" ? ARTIFACT_SNAPSHOT_OUTPUT_BYTES : TASK_ACCESS_OUTPUT_BYTES;
 
 export function taskAccessProbeStatus(files: FileService): Readonly<{ active: number; queued: number; unreaped: number }> {
   const owned = [...active].filter(probe => probe.files === files);
@@ -55,7 +60,7 @@ export function openTaskAccessProbes(files: FileService): void {
   closedServices.delete(files);
 }
 
-function unknown(task: TaskAccess, reason: string, started = false, cleanup = true): Observation {
+function unknown(task: IsolatedReadTask, reason: string, started = false, cleanup = true): Observation {
   const recheckAfter = !cleanup || reason === "probe_still_running" ? "probe_cleanup_verified"
     : reason === "probe_capacity_exceeded" || reason === "probe_queue_timeout" ? "probe_capacity_available"
     : reason === "probe_service_closing" ? "service_running"
@@ -68,7 +73,7 @@ function unknown(task: TaskAccess, reason: string, started = false, cleanup = tr
     childStarted: started, childCleanupVerified: cleanup, retryable: false, recheckAfter, nextAction };
 }
 
-function denied(task: TaskAccess, error: PolicyDenied, started = false, cleanup = true): Observation {
+function denied(task: IsolatedReadTask, error: PolicyDenied, started = false, cleanup = true): Observation {
   return { ...unknown(task, error.code, started, cleanup), ...policyDenialDetails(error),
     state: "blocked", policy: "denied" };
 }
@@ -182,13 +187,13 @@ async function start(probe: Probe): Promise<void> {
     child.stderr!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => {
       bytes += Buffer.byteLength(chunk);
-      if (bytes > TASK_ACCESS_OUTPUT_BYTES) { stop(probe, "probe_output_rejected"); return; }
+      if (bytes > outputLimit(probe.request.task)) { stop(probe, "probe_output_rejected"); return; }
       stdout += chunk;
     });
     child.stderr!.on("data", (chunk: string) => {
       // Never forward stderr, environment, target paths or native error text.
       bytes += Buffer.byteLength(chunk);
-      if (bytes > TASK_ACCESS_OUTPUT_BYTES) stop(probe, "probe_output_rejected");
+      if (bytes > outputLimit(probe.request.task)) stop(probe, "probe_output_rejected");
     });
     child.stdin!.on("error", () => { /* close is the only cleanup receipt. */ });
     child.on("error", () => stop(probe, "probe_start_failed"));
@@ -239,20 +244,23 @@ function pump(): void {
   while (active.size < TASK_ACCESS_MAX_CHILDREN && queue.length) {
     const probe = queue.shift()!;
     if (probe.phase !== "queued") continue;
-    if (closedServices.has(probe.files)) { stop(probe, "probe_service_closing"); continue; }
+    if (closedServices.has(probe.files) || (probe.artifactOwner && closedArtifactOwners.has(probe.artifactOwner))) {
+      stop(probe, "probe_service_closing"); continue;
+    }
     probe.phase = "starting";
     active.add(probe);
     void start(probe);
   }
 }
 
-export async function inspectIsolatedTaskAccess(
-  config: AppConfig, files: FileService, task: TaskAccess, auth?: VerifiedRequestAuth,
+async function inspectIsolatedRead(
+  config: AppConfig, files: FileService, task: IsolatedReadTask, auth?: VerifiedRequestAuth, artifactOwner?: object,
 ): Promise<Observation> {
   let selected: Probe | undefined;
   try {
-    if (closedServices.has(files)) return unknown(task, "probe_service_closing");
+    if (closedServices.has(files) || (artifactOwner && closedArtifactOwners.has(artifactOwner))) return unknown(task, "probe_service_closing");
     if (!await grantCurrent(auth)) return unknown(task, "authorization_unverified");
+    if (closedServices.has(files) || (artifactOwner && closedArtifactOwners.has(artifactOwner))) return unknown(task, "probe_service_closing");
     const policy = files.policy?.readOnlyProbeSeed() ?? null;
     // A missing service policy must not turn a configured restriction off.
     if (Boolean(config.reachPolicyFile) !== Boolean(policy)) throw new PolicyDenied("POLICY_CHANGED");
@@ -263,7 +271,13 @@ export async function inspectIsolatedTaskAccess(
     const normalizedTask = { ...task, path: expandPath(task.path, files.defaultCwd),
       ...(task.operation === "create_file" && task.expectedVolumeRoot
         ? { expectedVolumeRoot: expandPath(task.expectedVolumeRoot, files.defaultCwd) } : {}) };
-    const key = createHash("sha256").update(JSON.stringify({ context: request.context, policy,
+    let ownerKey: string | undefined;
+    if (artifactOwner) {
+      ownerKey = artifactOwnerKeys.get(artifactOwner);
+      if (!ownerKey) { ownerKey = randomUUID(); artifactOwnerKeys.set(artifactOwner, ownerKey); }
+    }
+    const key = createHash("sha256").update(JSON.stringify({ context: request.context, policy, artifactOwner: ownerKey,
+      artifactSnapshot: task.operation === "artifact_scan" ? request.nonce : undefined,
       task: normalizedTask, principal: auth?.uploadCheckpointScope ?? auth?.method ?? "local" })).digest("hex");
     let entries = pending.get(files);
     if (!entries) { entries = new Map(); pending.set(files, entries); }
@@ -275,7 +289,7 @@ export async function inspectIsolatedTaskAccess(
       let resolveClosed!: () => void;
       const result = new Promise<Observation>(done => { resolve = done; });
       const closed = new Promise<void>(done => { resolveClosed = done; });
-      probe = { files, key, request, auth, result, resolve, closed, resolveClosed,
+      probe = { files, key, request, auth, artifactOwner, result, resolve, closed, resolveClosed,
         phase: "queued", responded: false };
       entries.set(key, probe);
       queue.push(probe);
@@ -297,6 +311,47 @@ export async function inspectIsolatedTaskAccess(
     return error instanceof PolicyDenied ? denied(task, error, started, cleanup)
       : unknown(task, "probe_context_unverified", started, cleanup);
   }
+}
+
+export function inspectIsolatedTaskAccess(
+  config: AppConfig, files: FileService, task: TaskAccess, auth?: VerifiedRequestAuth,
+): Promise<Observation> {
+  return inspectIsolatedRead(config, files, task, auth);
+}
+
+export interface ArtifactSnapshotResult {
+  complete: boolean;
+  entries: ArtifactSnapshotEntry[];
+  reason: string;
+  childCleanupVerified: boolean;
+}
+
+export async function inspectIsolatedArtifactSnapshot(
+  config: AppConfig, files: FileService, task: ArtifactSnapshotTask, owner: object,
+): Promise<ArtifactSnapshotResult> {
+  const result = await inspectIsolatedRead(config, files, task, undefined, owner);
+  const parsed = artifactSnapshotObservationSchema.safeParse(Object.fromEntries(
+    Object.keys(artifactSnapshotObservationSchema.shape).filter(key => key in result).map(key => [key, result[key]]),
+  ));
+  const complete = parsed.success && parsed.data.state === "observed" && parsed.data.coverage === "complete"
+    && result.childCleanupVerified === true;
+  return { complete, entries: complete && parsed.success ? parsed.data.entries : [],
+    reason: typeof result.reason === "string" ? result.reason : "snapshot_unavailable",
+    childCleanupVerified: result.childCleanupVerified === true };
+}
+
+// Closing a job manager must not close diagnostic probes on the same service.
+export async function closeArtifactSnapshotProbes(files: FileService, owner: object): Promise<void> {
+  closedArtifactOwners.add(owner);
+  const owned = [...queue, ...active].filter(probe => probe.files === files && probe.artifactOwner === owner);
+  for (const probe of owned) stop(probe, "probe_service_closing");
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      Promise.all(owned.map(probe => probe.closed)),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, TASK_ACCESS_REAP_GRACE_MS + 50); }),
+    ]);
+  } finally { if (timer) clearTimeout(timer); }
 }
 
 export async function closeTaskAccessProbes(files: FileService): Promise<ReturnType<typeof taskAccessProbeStatus>> {

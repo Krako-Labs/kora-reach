@@ -23,11 +23,19 @@ async function freePort(): Promise<number> {
   });
 }
 
-async function waitForJob(baseUrl: string, id: string, headers: Record<string, string>) {
+interface ConsoleJob {
+  status: string;
+  output: string;
+  artifactDiscovery?: { state: string };
+  artifacts: Array<{ id: string; name: string; revision: string; kind: string; previewMode: string }>;
+}
+
+async function waitForJob(baseUrl: string, id: string, headers: Record<string, string>,
+  matches: (job: ConsoleJob) => boolean = () => true) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const response = await fetch(`${baseUrl}/api/reach/jobs/${id}`, { headers });
-    const body = await response.json() as { job: { status: string; output: string; artifacts: Array<{ id: string; name: string; revision: string; kind: string; previewMode: string }> } };
-    if (body.job.status !== "running") return body.job;
+    const body = await response.json() as { job: ConsoleJob };
+    if (body.job.status !== "running" && matches(body.job)) return body.job;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error("Job did not finish");
@@ -66,8 +74,9 @@ describe("Reach Console HTTP API", () => {
       });
       expect(createdResponse.status).toBe(201);
       const created = await createdResponse.json() as { job: { id: string } };
-      const job = await waitForJob(baseUrl, created.job.id, authorization);
-      expect(job).toMatchObject({ status: "succeeded", output: expect.stringContaining("console-live") });
+      const terminal = await waitForJob(baseUrl, created.job.id, authorization);
+      expect(terminal).toMatchObject({ status: "succeeded", output: expect.stringContaining("console-live") });
+      const job = await waitForJob(baseUrl, created.job.id, authorization, value => value.artifactDiscovery?.state === "available");
       expect(job.artifacts[0]).toMatchObject({ name: "output.txt", kind: "text", previewMode: "text" });
       expect(job.artifacts[0]).not.toHaveProperty("absolutePath");
 
@@ -158,7 +167,8 @@ describe("Reach Console HTTP API", () => {
         body: JSON.stringify({ command: "printf 'remote-log\\n'; printf 'remote-artifact\\n' > remote.txt" }),
       });
       const created = await createdResponse.json() as { job: { id: string } };
-      const remoteJob = await waitForJob(remoteUrl, created.job.id, remoteAuth);
+      await waitForJob(remoteUrl, created.job.id, remoteAuth);
+      const remoteJob = await waitForJob(remoteUrl, created.job.id, remoteAuth, value => value.artifactDiscovery?.state === "available");
 
       const connectedResponse = await fetch(`${gatewayUrl}/api/reach/nodes/connect`, {
         method: "POST",

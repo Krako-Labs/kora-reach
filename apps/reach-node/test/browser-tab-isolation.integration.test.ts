@@ -106,11 +106,13 @@ describe("tab enumeration isolation", () => {
       tabs: [{ id: "tab-1" }], complete: false,
       unavailable: [{ id: "tab-2", code: "TAB_TITLE_TIMEOUT" }],
     });
+    // pregate-literal: timeout=1500 documents the unchanged TAB_TITLE_TIMEOUT_MS budget, which is separate from the CDP connect timeout.
     // gstack-timing-ok: verifies the real 1500 ms observation deadline with scheduling headroom.
     expect(performance.now() - started).toBeLessThan(4000);
     expect(pages[1]!.title).toHaveBeenCalledTimes(1);
     const repeatStarted = performance.now();
     const repeated = await client.callTool({ name: "browser_list_tabs", arguments: {} });
+    // pregate-literal: timeout=1500 documents the unchanged TAB_TITLE_TIMEOUT_MS budget used by cached title observations.
     // gstack-timing-ok: cached timeout must return without starting a second 1500 ms deadline.
     expect(performance.now() - repeatStarted).toBeLessThan(750);
     expect(repeated.structuredContent).toMatchObject({ complete: false, unavailable: [{ code: "TAB_TITLE_TIMEOUT" }] });
@@ -291,6 +293,7 @@ describe("tab enumeration isolation", () => {
       const started = performance.now();
       const results = await Promise.all(Array.from({ length: 4 }, () =>
         client.callTool({ name: "browser_list_tabs", arguments: {} })));
+      // pregate-literal: timeout=1500 documents the unchanged shared TAB_TITLE_TIMEOUT_MS budget for both title-read contexts.
       // gstack-timing-ok: both contexts share the existing 1500 ms budget, with scheduling headroom.
       expect(performance.now() - started).toBeLessThan(2600);
       for (const result of results) expect(result.structuredContent).toMatchObject({

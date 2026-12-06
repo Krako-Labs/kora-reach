@@ -235,7 +235,7 @@ describe("M4 durable local jobs", () => {
     const live = await restored.get(job.id);
     expect(live).toMatchObject({ id: job.id, runId: job.runId, status: "running", recovery: "attached" });
     expect(live.output).toContain("before");
-    expect(live.artifacts.map(a => a.name)).toEqual(["result.txt"]);
+    await expect.poll(async () => (await restored.get(job.id)).artifacts.map(a => a.name)).toEqual(["result.txt"]);
     await restored.stop(job.id);
     expect(await until(restored, job.id, "stopped")).toMatchObject({ recovery: "terminal" });
     const events = (await readFile(path.join(f.state, "runs", job.id, "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
@@ -253,7 +253,7 @@ describe("M4 durable local jobs", () => {
     }, { timeout: 5000 }).toBe(7);
     const restored = await f.open();
     expect(await restored.get(job.id)).toMatchObject({ status: "failed", exitCode: 7, recovery: "terminal", output: "after\n" });
-    expect((await restored.get(job.id)).artifacts.map(a => a.name)).toContain("final.txt");
+    await expect.poll(async () => (await restored.get(job.id)).artifacts.map(a => a.name)).toContain("final.txt");
     expect(await readFile(path.join(f.root, "launches.txt"), "utf8")).toBe("x");
     const observations = await readFile(path.join(f.state, "lifecycle.jsonl"), "utf8");
     await f.close(restored);
@@ -286,10 +286,11 @@ describe("M4 durable local jobs", () => {
     const f = await fixture();
     const job = await f.jobs.start("printf ready");
     await until(f.jobs, job.id, "succeeded");
-    // The current writer can expose terminal memory before its atomic save
-    // completes. Compare metadata only after that writer persists completion.
+    // The owner may still publish artifact metadata after terminal status.
+    // Compare bytes only after its final discovery record has reached disk.
     await expect.poll(() => stored(f.state, job.id), { timeout: 5000 })
-      .toMatchObject({ status: "succeeded", recovery: "terminal", exitCode: 0 });
+      .toMatchObject({ status: "succeeded", recovery: "terminal", exitCode: 0,
+        artifactDiscovery: { state: "available" } });
     const before = await readFile(path.join(f.state, "jobs.json"), "utf8");
     await expect(f.open()).rejects.toThrow("reservation is occupied");
     const alias = path.join(f.root, "alias");
@@ -410,7 +411,8 @@ describe("M4 durable local jobs", () => {
     await symlink(f.root, alias);
     const job = await f.jobs.start("printf ready > visible.txt", alias);
     const done = await until(f.jobs, job.id, "succeeded");
-    expect(done.artifacts.map(artifact => artifact.name)).toEqual(["visible.txt"]);
+    expect(done.status).toBe("succeeded");
+    await expect.poll(async () => (await f.jobs.get(job.id)).artifacts.map(artifact => artifact.name)).toEqual(["visible.txt"]);
     await expect(f.jobs.start("true", f.state)).rejects.toThrow("cannot be a job workspace");
   });
 
