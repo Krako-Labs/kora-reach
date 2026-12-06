@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, stat, symlink } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +23,22 @@ function cli(...args: string[]) {
 }
 
 describe("compiled owner policy CLI", () => {
+  it.skipIf(!["darwin", "linux"].includes(process.platform))("creates an exact absent project from one owner command without granting its parent", async () => {
+    const f = await setup(), target = path.join(f.root, "new approved project");
+    const dryRun = cli("grant", "--policy-file", f.file, "--approve-path", target, "--create-root", "--dry-run");
+    expect(dryRun.code).toBe(0); expect(dryRun.data.operation).toBe("create_and_grant_planned");
+    await expect(stat(target)).rejects.toMatchObject({ code: "ENOENT" });
+    const result = cli("grant", "--policy-file", f.file, "--approve-path", target, "--create-root");
+    expect(result.code).toBe(0);
+    expect(result.data).toMatchObject({ operation: "grant", rootCreation: { recordedPhase: "registered", rootState: "ready" } });
+    expect(result.data.roots.map((root: { path: string }) => root.path)).toEqual([f.first, target]);
+    const status = cli("status", "--policy-file", f.file, "--approve-path", target);
+    expect(status.code).toBe(0); expect(status.data.rootCreation.recordedPhase).toBe("registered");
+    expect(cli("grant", "--policy-file", f.file, "--approve-path", target, "--create-root").data.operation).toBe("unchanged");
+    const traversal = cli("grant", "--policy-file", f.file, "--approve-path", f.root + "/child/../other", "--create-root");
+    expect(traversal.code).toBe(1); expect(traversal.data.error).toContain("normalized");
+  });
+
   it.each(["invalid_json", "invalid_schema"])("does not echo private policy contents for %s", async kind => {
     const f = await setup(), secret = "SYNTHETIC-PRIVATE-CONTENT-MUST-STAY-LOCAL";
     await writeFile(f.file, kind === "invalid_json" ? secret : JSON.stringify({

@@ -5,6 +5,7 @@ import path from "node:path";
 import { withGoalWriter } from "./goal-checkpoint-writer.js";
 import { syncDirectory } from "./reach-durability.js";
 import { within } from "./workspace-policy.js";
+import { finishRootCreation, inspectRootCreation, prepareRootCreation } from "./workspace-root-create.js";
 import {
   captureRootIdentity, describeRootIdentities, inspectRootIdentity, policyHistoryDirectory, policyRecordDigest,
   policyRevision, readManagedPolicyHead, readManagedPolicyRecord, readPendingPolicyTransition,
@@ -19,6 +20,7 @@ export interface WorkspacePolicyCommand {
   approvePath?: string;
   expectedRevision?: string;
   dryRun?: boolean;
+  createRoot?: boolean;
   limit?: number;
 }
 
@@ -163,7 +165,10 @@ async function recover(file: string, command: WorkspacePolicyCommand) {
 
 export async function manageWorkspacePolicy(command: WorkspacePolicyCommand) {
   const file = privateLocation(command.policyFile), action = command.action;
-  if (action === "status") return storedStatus(file);
+  if (command.createRoot && action !== "grant") throw Error("--create-root is only valid with an exact owner grant.");
+  if (action === "status") return { ...storedStatus(file), ...(command.approvePath ? {
+    rootCreation: inspectRootCreation(file, approvedTarget(command)),
+  } : {}) };
   if (action === "history") return readPolicyHistory(file, command.limit);
   if (!/^[a-f0-9]{64}$/.test(command.expectedRevision ?? "")) throw Error("Use --expected-revision from the current owner status.");
   return withGoalWriter(path.dirname(file), async () => {
@@ -185,13 +190,24 @@ export async function manageWorkspacePolicy(command: WorkspacePolicyCommand) {
     const index = roots.findIndex(root => root.path === target);
     if (action === "grant" && index >= 0 && previous) {
       if (inspectRootIdentity(roots[index]!) !== "ready") throw Error("Existing root identity is unavailable or changed. Inspect it and explicitly rebind if approved.");
-      return { ...storedStatus(file), operation: "unchanged", ...coverage(target, roots) };
+      const rootCreation = command.createRoot && !command.dryRun ? await finishRootCreation(file, target, revision) : null;
+      return { ...storedStatus(file), operation: "unchanged", ...coverage(target, roots), ...(rootCreation ? { rootCreation } : {}) };
     }
     if (action === "revoke" && index < 0) return { ...storedStatus(file), operation: "no_exact_grant", ...coverage(target, roots) };
     if (action === "rebind" && index < 0) throw Error("Only an existing approved root can be rebound.");
+    if (command.createRoot && index < 0 && roots.length >= 32) throw Error("At most 32 project roots may be approved.");
+    const creation = command.createRoot ? await prepareRootCreation(file, target, revision, command.dryRun) : undefined;
+    if (creation?.phase === "planned") return { ...storedStatus(file), operation: "create_and_grant_planned",
+      approvedPath: target, resultingRoots: [...roots.map(root => root.path), target],
+      executionPermissionChanged: false, requiresManagedPolicyRuntime: true, legacyBinaryRollbackAllowed: false,
+      rootCreation: { recordedPhase: "planned", target, filesystemChanged: false },
+      ...coverage(target, roots, baselineRoots) };
     if (action === "revoke") roots.splice(index, 1);
     else {
-      const identity = captureRootIdentity(target, true);
+      const identity = creation?.identity ?? captureRootIdentity(target, true);
+      if (creation && (inspectRootIdentity(identity) !== "ready" || lstatSync(target).isSymbolicLink())) {
+        throw Error("Created root identity changed before policy registration. Inspect its receipt; no scope was granted.");
+      }
       if (index < 0) roots.push(identity);
       else if (action === "rebind" || !previous) roots[index] = identity;
     }
@@ -221,7 +237,8 @@ export async function manageWorkspacePolicy(command: WorkspacePolicyCommand) {
     await replacePrivate(file, nextRaw);
     await saveHead(file, { version: 1, currentRevision: nextRevision, currentRecordDigest: policyRecordDigest(next),
       pendingRevision: null, pendingRecordDigest: null });
+    const rootCreation = creation ? await finishRootCreation(file, target, nextRevision) : null;
     return { ...storedStatus(file), operation: action, approvedPath: target, executionPermissionChanged: false,
-      ...coverage(target, roots, baselineRoots) };
+      ...coverage(target, roots, baselineRoots), ...(rootCreation ? { rootCreation } : {}) };
   });
 }

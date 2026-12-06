@@ -25,6 +25,26 @@ node scripts/workspace-policy.mjs grant --approve-path /absolute/path/to/project
 
 The command adds that exact root and preserves the other approved roots. It reads the current revision, then commits only if that revision still matches. It does not enable host execution, change the OAuth connection, or approve a parent folder.
 
+### Create a new project root
+
+If the exact approved directory does not exist, create and register it with one owner command:
+
+```sh
+node scripts/workspace-policy.mjs grant --approve-path /absolute/existing-parent/new-project --create-root
+```
+
+This opt-in command requires **macOS or Linux and Python 3**. The normal CLI and grants for existing directories do not need Python. The parent must already exist. Reach creates only the final directory, with private permissions, using a directory descriptor bound to that parent's identity. It never adds the parent to the approved data roots. Use ordinary admitted file operations to create subdirectories after the root is registered.
+
+`--dry-run` checks the exact scope and parent without creating the directory or changing policy. `--create-root` rejects an existing unregistered directory; use normal `grant` for an existing directory that the owner has approved. It also rejects path spellings with traversal components. A missing interpreter fails before creation is attempted.
+
+Creation and policy registration have separate durable receipts. If a verified directory was created but policy registration did not finish, a repeated command verifies its identity and resumes only registration. It preserves unrelated grants made in the meantime. An interrupted creation with an unknown outcome remains blocked; Reach does not delete, recreate, or grant an unverified directory. Inspect its receipt with:
+
+```sh
+node scripts/workspace-policy.mjs status --approve-path /absolute/existing-parent/new-project
+```
+
+The result distinguishes `prepared`, `created`, and `registered`. A recorded registration does not prove current MCP or OS access. After revocation, the old creation receipt cannot restore the grant. A fresh owner-authorized normal grant is required. Project move, rename, delete, and automatic resolution of an uncertain creation remain outside this command.
+
 If an agent is operating the owner account under an explicit instruction to approve that exact project, it can perform the supported workflow. It should reuse that instruction instead of asking again. A normal MCP connection alone is not owner approval.
 
 Use `--state-dir /absolute/installation/state` for a nondefault installation. Linux installations commonly use `~/.local/share/kora-reach-linux`; pass the expanded absolute path. Use `--policy-file /absolute/policy.json` when the policy lives elsewhere. Do not select another installation's policy just because it is reachable.

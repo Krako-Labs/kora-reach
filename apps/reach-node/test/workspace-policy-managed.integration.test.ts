@@ -41,12 +41,12 @@ async function enroll(base: string, approval: string, name: string) {
   return { ...client, ...await response.json() as { access_token: string; refresh_token: string } };
 }
 
-it("keeps exact owner grants across real Node restart and independent OAuth clients, then enforces revocation", async () => {
+it.each(["existing", "create"])("keeps exact owner grants (%s root) across real Node restart and independent OAuth clients, then enforces revocation", async rootMode => {
   const root = await mkdtemp(path.join(os.tmpdir(), "reach-managed-policy-http-"));
   const workspace = path.join(root, "workspace"), project = path.join(root, "project");
   const outside = path.join(root, "other-project"), policyFile = path.join(root, "policy.json");
-  for (const directory of [workspace, project, outside]) await mkdir(directory);
-  await writeFile(path.join(project, "original.txt"), "original-project-evidence");
+  for (const directory of [workspace, ...(rootMode === "existing" ? [project] : []), outside]) await mkdir(directory);
+  if (rootMode === "existing") await writeFile(path.join(project, "original.txt"), "original-project-evidence");
   await writeFile(policyFile, JSON.stringify({ version: 2, mode: "restricted", roots: [workspace], allowExecution: true }), { mode: 0o600 });
   const port = await freePort(), token = randomUUID(), approval = randomUUID(), base = "http://127.0.0.1:" + port;
   const options = { port, token, environment: {
@@ -66,9 +66,9 @@ it("keeps exact owner grants across real Node restart and independent OAuth clie
   };
   const call = (client: Client, name: string, arguments_: Record<string, unknown> = {}) =>
     client.callTool({ name, arguments: arguments_ });
-  const command = async (action: "grant" | "revoke") => {
+  const command = async (action: "grant" | "revoke", createRoot = false) => {
     const status = await manageWorkspacePolicy({ action: "status", policyFile }) as { revision: string };
-    return manageWorkspacePolicy({ action, policyFile, path: project, approvePath: project, expectedRevision: status.revision });
+    return manageWorkspacePolicy({ action, policyFile, path: project, approvePath: project, expectedRevision: status.revision, createRoot });
   };
   try {
     // These are real OAuth clients on an isolated server, not claims about hosted ChatGPT/Claude UI.
@@ -84,7 +84,7 @@ it("keeps exact owner grants across real Node restart and independent OAuth clie
     const nodeId = before.node.id;
     const oauthBefore = JSON.parse(await readFile(path.join(root, "oauth.json"), "utf8"));
 
-    await command("grant");
+    await command("grant", rootMode === "create");
     expect(JSON.parse(await readFile(path.join(root, "oauth.json"), "utf8"))).toEqual(oauthBefore);
     const after = data(await call(first, "reach_workspace_policy", { includeHistory: true }));
     expect(after.policy.current).toBe(true);
@@ -93,6 +93,10 @@ it("keeps exact owner grants across real Node restart and independent OAuth clie
     ]));
     expect(after.history.entries[0]).toMatchObject({ action: "grant", approvedPath: project });
     expect(after.principal.id).toBe(before.principal.id);
+    if (rootMode === "create") {
+      expect((await call(first, "write_file", { path: path.join(project, "original.txt"), content: "original-project-evidence" })).isError).not.toBe(true);
+      expect((await call(first, "list_directory", { path: root })).isError).toBe(true);
+    }
     expect((await call(first, "read_file", { path: path.join(project, "original.txt") })).isError).not.toBe(true);
     expect((await call(first, "write_file", { path: path.join(project, "probe.txt"), content: "verified-probe" })).isError).not.toBe(true);
     expect(await readFile(path.join(project, "probe.txt"), "utf8")).toBe("verified-probe");
