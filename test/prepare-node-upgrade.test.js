@@ -604,3 +604,34 @@ for(const removed of [["scripts/auth-state.mjs"],["docs/NONINTERACTIVE_AUTH.md"]
     await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
   });
 }
+
+const ownerGuide="docs/BROWSER_OWNER_HANDOFF.md";
+async function ownerGuideFixture() {
+  const f=await fixture();
+  await writeFile(path.join(f.nodeDir,"dist/src/browser-owner-http.js"),"// browser owner runtime fixture\n");
+  await mkdir(path.join(f.candidate,"docs"));
+  await writeFile(path.join(f.candidate,ownerGuide),await readFile(new URL("../docs/BROWSER_OWNER_HANDOFF.md",import.meta.url)));
+  return f;
+}
+test("owner handoff guide is staged byte-for-byte and included in payload identity",async()=>{
+  const f=await ownerGuideFixture(), first=run(f,["--stage"]);
+  assert.equal(first.status,0,first.stderr);
+  const target=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0",ownerGuide);
+  assert.deepEqual(await readFile(target),await readFile(path.join(f.candidate,ownerGuide)));
+  assert.equal(JSON.parse(run(f,["--stage"]).stdout).result,"already_staged");
+  await writeFile(target,"modified staged guide\n");
+  const repeated=run(f,["--stage"]);
+  assert.notEqual(repeated.status,0);assert.match(repeated.stderr,/differs/);
+  await unchanged(f);
+});
+test("rejects owner runtime missing the guide before staging",async()=>{
+  const f=await ownerGuideFixture();await rm(path.join(f.candidate,ownerGuide));
+  const result=run(f,["--stage"]);assert.notEqual(result.status,0);assert.match(result.stderr,/requires its owner guide/);
+  await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
+});
+test("rejects a symlinked owner handoff guide before staging",async()=>{
+  const f=await ownerGuideFixture(), target=path.join(f.candidate,ownerGuide);
+  await rm(target);await symlink(path.join(f.state,"start.sh"),target);
+  const result=run(f,["--stage"]);assert.notEqual(result.status,0);assert.match(result.stderr,/ordinary file/);
+  await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
+});

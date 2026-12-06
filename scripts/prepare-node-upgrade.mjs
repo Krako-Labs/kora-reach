@@ -109,6 +109,19 @@ async function payloadFiles(root) {
   catch(error) {if(error.code!=="ENOENT") throw error;}
   if(authRuntime && !support.includes("scripts/auth-state.mjs"))
     throw Error("Authentication runtime requires its owner recovery CLI and guide");
+  // New owner-handoff builds require their operator guide. Preserve legacy
+  // candidates without the runtime, and bind any supplied guide to the digest.
+  const ownerGuide="docs/BROWSER_OWNER_HANDOFF.md";
+  let ownerRuntime=false, guidePresent=false;
+  try { await ordinary(path.join(root,"apps/reach-node/dist/src/browser-owner-http.js"),"file"); ownerRuntime=true; }
+  catch(error) {if(error.code!=="ENOENT") throw error;}
+  try {
+    await ordinary(path.join(root,"docs"),"directory");
+    await ordinary(path.join(root,ownerGuide),"file");
+    guidePresent=true;
+  } catch(error) {if(error.code!=="ENOENT") throw error;}
+  if(ownerRuntime && !guidePresent) throw Error("Browser owner handoff runtime requires its owner guide");
+  if(guidePresent) support.push(ownerGuide);
   return [...allowed,...support];
 }
 async function digest(root,distHash) {
