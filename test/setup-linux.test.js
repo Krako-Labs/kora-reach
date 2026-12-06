@@ -23,6 +23,8 @@ async function fixture() {
   await mkdir(path.join(node, "dist/src"), { recursive: true });
   await mkdir(path.join(node, "node_modules/@modelcontextprotocol/sdk"), { recursive: true });
   await writeFile(path.join(node, "package-lock.json"), "{}\n");
+  await mkdir(path.join(node, "scripts"), { recursive: true });
+  await writeFile(path.join(node, "scripts/build-server.mjs"), "// source fixture\n");
   await writeFile(path.join(node, "dist/src/server.js"), "// isolated setup fixture\n");
   await writeFile(path.join(node, "node_modules/@modelcontextprotocol/sdk/package.json"), "{}\n");
   await mkdir(path.join(root, "apps/reach-mail/bin"), { recursive: true });
@@ -240,4 +242,39 @@ test("a runtime-only package rejects mail selection before creating private stat
     ], { platform: "linux", homeDirectory: f.homeDirectory, projectRoot: f.root }), /--with-mail/);
     await assert.rejects(stat(f.state), { code: "ENOENT" });
   } finally { await rm(f.temporary, { recursive: true, force: true }); }
+});
+
+// Synthetic dry runs only: no service, credential, or package startup.
+test("Linux package admission rejects foreign, wrong-CPU and missing identities before writes", async () => {
+  const scenarios = [
+    { name: "generic", file: "BUILD.json", value: { platform: "darwin", architecture: "arm64" }, message: /not Linux server archives/ },
+    { name: "wrong-os", file: "PREVIEW_BUILD.json", override: { platform: "darwin" }, message: /OS or CPU architecture/ },
+    { name: "wrong-cpu", file: "PREVIEW_BUILD.json", override: { architecture: process.arch === "x64" ? "arm64" : "x64" }, message: /OS or CPU architecture/ },
+    { name: "missing", message: /identity missing/ },
+    { name: "invalid", file: "PREVIEW_BUILD.json", value: {}, message: /identity invalid/ },
+    { name: "symlink", file: "PREVIEW_BUILD.json", override: {}, symlink: true, message: /identity invalid/ },
+    { name: "correct", file: "PREVIEW_BUILD.json", override: {} },
+  ];
+  for (const scenario of scenarios) {
+    const f = await fixture();
+    try {
+      await rm(path.join(f.root, "apps/reach-node/scripts/build-server.mjs"));
+      if (scenario.file) {
+        const manifest = { format: 1, preview: true, productionCertified: false, packageProfile: "server", includesMail: false,
+          platform: "linux", architecture: process.arch, baseGitSha: "a".repeat(40),
+          sourceContentSha256: "b".repeat(64), compiledRuntimeSha256: "c".repeat(64), ...scenario.override };
+        const target = path.join(f.root, scenario.file);
+        if (scenario.symlink) {
+          const ordinary = path.join(f.temporary, "manifest-fixture.json");
+          await writeFile(ordinary, JSON.stringify(manifest));
+          await symlink(ordinary, target);
+        } else await writeFile(target, JSON.stringify(scenario.value ?? manifest));
+      }
+      const args = ["--workspace", f.workspace, "--state-dir", f.state, "--dry-run", "--no-install"];
+      const context = { platform: "linux", projectRoot: f.root, homeDirectory: f.homeDirectory, run: () => { throw Error("Unexpected subprocess"); } };
+      if (scenario.message) await assert.rejects(setupLinux(args, context), scenario.message, scenario.name);
+      else assert.equal((await setupLinux(args, context)).operation, "dry_run");
+      await assert.rejects(stat(f.state), { code: "ENOENT" });
+    } finally { await rm(f.temporary, { recursive: true, force: true }); }
+  }
 });

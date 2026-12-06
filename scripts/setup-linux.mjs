@@ -2,8 +2,8 @@
 // Fresh, unprivileged Linux setup. Never overwrites an existing installation.
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { chmod, lstat, mkdir, open, realpath, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -161,6 +161,46 @@ function run(command, args, cwd, extraEnv = {}) {
   }
 }
 
+// Fresh native Linux archives carry PREVIEW_BUILD.json, not the generic
+// desktop candidate BUILD.json. Source builds remain supported without a
+// manifest only when their server build entrypoint is present.
+// This checks identity, not authenticity; release tooling must also verify the
+// externally pinned archive and inventory digests.
+async function validateLinuxPackageIdentity(root, architecture) {
+  if (await pathExists(path.join(root, "BUILD.json"))) {
+    throw Error("Generic candidate packages are not Linux server archives. Use a native Linux preview package.");
+  }
+  const file = path.join(root, "PREVIEW_BUILD.json");
+  if (!await pathExists(file)) {
+    const source = path.join(root, "apps/reach-node/scripts/build-server.mjs");
+    try {
+      const info = await lstat(source);
+      if (info.isFile() && !info.isSymbolicLink()) return;
+    } catch (error) { if (error.code !== "ENOENT") throw error; }
+    throw Error("Linux package identity missing. Use a complete source checkout or native Linux preview archive.");
+  }
+  let manifest;
+  try {
+    const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await fd.stat();
+      if (!info.isFile() || info.nlink !== 1 || info.size < 2 || info.size > 1024 * 1024)
+        throw Error("Linux package identity invalid.");
+      manifest = JSON.parse(await fd.readFile("utf8"));
+    } finally { await fd.close(); }
+  } catch { throw Error("Linux package identity invalid."); }
+  if (!manifest || manifest.format !== 1 || manifest.preview !== true || manifest.productionCertified !== false ||
+      !["server", "server-mail"].includes(manifest.packageProfile) ||
+      manifest.includesMail !== (manifest.packageProfile === "server-mail") ||
+      !(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).test(manifest.baseGitSha ?? "") ||
+      !/^[a-f0-9]{64}$/.test(manifest.sourceContentSha256 ?? "") ||
+      !/^[a-f0-9]{64}$/.test(manifest.compiledRuntimeSha256 ?? "")) {
+    throw Error("Linux package identity invalid.");
+  }
+  if (manifest.platform !== "linux" || manifest.architecture !== architecture)
+    throw Error("Linux package OS or CPU architecture does not match the runtime.");
+}
+
 export async function setupLinux(args, context = {}) {
   // Overrides are for isolated tests, never CLI flags.
   const platform = context.platform ?? process.platform;
@@ -203,6 +243,7 @@ export async function setupLinux(args, context = {}) {
   if (options.service === "user" && await pathExists(unitPath)) {
     throw Error("The user service already exists. Initial setup will not replace it.");
   }
+  await validateLinuxPackageIdentity(root, process.arch);
   await ensurePlainDirectory(options.stateDirectory);
   if (await pathExists(options.workspace) && !(await stat(options.workspace)).isDirectory()) throw Error("Workspace is not a directory.");
   if (options.customWorkspace && !await pathExists(options.workspace)) throw Error("Custom workspace does not exist.");

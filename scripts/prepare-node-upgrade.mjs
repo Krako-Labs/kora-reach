@@ -151,6 +151,8 @@ async function main() {
     /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z][0-9A-Za-z.-]*)?$/.test(pkg.version);
   if(!validVersion || build.format!==1 || !/^[a-f0-9]{40}$/.test(build.commit) || build.nodePackageVersion!==pkg.version ||
     build.entrypoint!=="apps/reach-node/dist/src/server.js" || build.productionCertified!==false) throw Error("Candidate build identity invalid");
+  if (build.platform !== process.platform || build.architecture !== process.arch)
+    throw Error("Candidate OS or CPU architecture does not match the runtime");
   await verifyTaskAccessRuntime(candidate, build.taskAccessRuntime);
   const distHash=await inventory(sourceDist), payloadDigest=await digest(candidate,distHash);
   const actualState=await realpath(state), actualCandidate=await realpath(candidate);

@@ -28,7 +28,7 @@ async function fixture() {
   await writeFile(path.join(nodeDir,"package.json"),JSON.stringify(pkg));
   await writeFile(path.join(nodeDir,"package-lock.json"),JSON.stringify({name:pkg.name,version:pkg.version,lockfileVersion:3,requires:true,packages:{"":{name:pkg.name,version:pkg.version}}}));
   await writeFile(path.join(nodeDir,"dist/src/server.js"),"console.log('safe fixture')\n");
-  await writeFile(path.join(candidate,"BUILD.json"),JSON.stringify({format:1,commit,nodePackageVersion:pkg.version,entrypoint:"apps/reach-node/dist/src/server.js",productionCertified:false}));
+  await writeFile(path.join(candidate,"BUILD.json"),JSON.stringify({format:1,commit,nodePackageVersion:pkg.version,platform:process.platform,architecture:process.arch,entrypoint:"apps/reach-node/dist/src/server.js",productionCertified:false}));
   return {home,state,candidate,installRoot,files,nodeDir};
 }
 async function unchanged(f) {
@@ -634,4 +634,19 @@ test("rejects a symlinked owner handoff guide before staging",async()=>{
   await rm(target);await symlink(path.join(f.state,"start.sh"),target);
   const result=run(f,["--stage"]);assert.notEqual(result.status,0);assert.match(result.stderr,/ordinary file/);
   await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
+});
+
+// Plan-only checks preserve all existing fixture state and never stage or start.
+test("upgrade package admission rejects wrong OS, wrong CPU and missing platform identity", async()=>{
+  for(const patch of [{platform:process.platform==="darwin"?"linux":"darwin"},{architecture:process.arch==="x64"?"arm64":"x64"},{platform:undefined}]){
+    const f=await fixture();
+    const file=path.join(f.candidate,"BUILD.json");
+    const build=JSON.parse(await readFile(file,"utf8"));
+    await writeFile(file,JSON.stringify({...build,...patch}));
+    const r=run(f);
+    assert.notEqual(r.status,0);
+    assert.match(r.stderr,/OS or CPU architecture/);
+    await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});
+    await unchanged(f);
+  }
 });
