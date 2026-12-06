@@ -9,6 +9,7 @@ import express, { type NextFunction, type Request, type Response, type Router } 
 import { PolicyDenied } from "./workspace-policy.js";
 import { AuditUnavailable } from "./reach-audit.js";
 import { errorMessage } from "./errors.js";
+import { runBrowserAgentRequest } from "./browser-agent-request.js";
 import type { ReachArtifactFile, ReachJobManager } from "./reach-job-manager.js";
 import type { ReachNodeRegistry } from "./reach-node-registry.js";
 
@@ -19,7 +20,10 @@ const MAX_PREVIEW_SESSIONS = 256;
 
 function asyncRoute(handler: (request: Request, response: Response) => Promise<void>) {
   return (request: Request, response: Response, next: NextFunction) => {
-    void handler(request, response).catch(next);
+    // GET/HEAD handlers below only await status or artifact reads. Keep their
+    // work fenced after a disconnect, but do not invent an uncertain mutation.
+    void runBrowserAgentRequest(request, response, () => handler(request, response),
+      request.method !== "GET" && request.method !== "HEAD").catch(next);
   };
 }
 

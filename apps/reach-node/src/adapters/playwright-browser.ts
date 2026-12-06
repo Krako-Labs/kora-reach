@@ -243,6 +243,7 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
   #crashedPages = new WeakSet<Page>();
   #titleReads = { utility: new WeakMap<Page, PendingTitleRead>(), main: new WeakMap<Page, PendingTitleRead>() };
   #pageRevisions = new WeakMap<Page, number>();
+  #ownerFrames = new Map<string, { id: string; page: Page; url: string; revision: number; width: number; height: number; created: number }>();
 
   constructor(profileDirectory = PROFILE, private readonly attachPort?: number) {
     this.profileDirectory = profileDirectory;
@@ -638,6 +639,73 @@ export class PlaywrightBrowserAdapter implements BrowserPort {
   }
 
   async screenshot(tabId: string) { const page = await this.#page(tabId); return { data: (await page.screenshot({ type: "png" })).toString("base64"), mimeType: "image/png" as const }; }
+
+  async ownerIdentity(tabId: string): Promise<string> {
+    // An explicit attach port alone does not attest its profile or process.
+    if (this.attachPort !== undefined) throw managedSessionError();
+    const page = await this.#page(tabId), browser = this.#browser, record = this.#managed;
+    if (!browser?.isConnected() || !record || this.#crashedPages.has(page)) throw managedSessionError();
+    const published = await readManagedEndpoint(this.profileDirectory);
+    if (!published || JSON.stringify(published) !== JSON.stringify(managedEndpointSchema.parse(record))) throw managedSessionError();
+    await verifyManagedEndpoint(this.profileDirectory, record);
+    const session = await page.context().newCDPSession(page);
+    let targetId: string;
+    try {
+      const { targetInfo } = await session.send("Target.getTargetInfo");
+      if (targetInfo.type !== "page" || !/^[a-z0-9_-]{1,128}$/i.test(targetInfo.targetId)) throw managedSessionError();
+      targetId = targetInfo.targetId;
+    } catch { throw managedSessionError(); }
+    finally { await session.detach().catch(() => undefined); }
+    await verifyManagedEndpoint(this.profileDirectory, record);
+    if (this.#browser !== browser || this.#managed !== record || !browser.isConnected() ||
+      this.#tabs.get(tabId) !== page || page.isClosed() || this.#crashedPages.has(page)) throw managedSessionError();
+    // tab-N is process-local and may refer to a different Page after restart.
+    // CDP target IDs persist across reconnects to the same live browser. Keep
+    // only this digest, never the target's URL, title or other page metadata.
+    return digest(JSON.stringify(["reach-owner-target/v1", record.profile, record.profileDevice,
+      record.profileInode, record.uid, record.pid, record.startedAt, record.commandSha256,
+      record.browserId, targetId]));
+  }
+
+  async ownerView(tabId: string, expectedOrigin: string) {
+    const page = await this.#page(tabId), url = page.url(), revision = this.#pageRevisions.get(page) ?? 0;
+    if (sanitizeOrigin(url) !== expectedOrigin) throw new ControlError("UNEXPECTED_ORIGIN", "The approved tab changed site");
+    const size = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    const data = await page.screenshot({ type: "png", scale: "css", timeout: 8000 });
+    if (page.url() !== url || (this.#pageRevisions.get(page) ?? 0) !== revision) throw new ControlError("STALE_ELEMENT", "The approved tab changed during capture");
+    const frameId = randomUUID();
+    this.#ownerFrames.set(tabId, { id: frameId, page, url, revision, ...size, created: performance.now() });
+    return { data: data.toString("base64"), mimeType: "image/png" as const, ...size, frameId };
+  }
+
+  async ownerInput(tabId: string, expectedOrigin: string, input: { frameId: string; action: "click" | "text" | "key" | "scroll"; x?: number; y?: number; text?: string; key?: string; deltaY?: number }) {
+    const frame = this.#ownerFrames.get(tabId), page = await this.#page(tabId);
+    if (!frame || input.frameId !== frame.id || frame.page !== page || performance.now() - frame.created > 30_000 ||
+      page.url() !== frame.url || sanitizeOrigin(page.url()) !== expectedOrigin || (this.#pageRevisions.get(page) ?? 0) !== frame.revision) {
+      throw new ControlError("STALE_ELEMENT", "Refresh the owner view before input; previous inputs are never replayed");
+    }
+    // Consume before dispatch. A lost reply must never duplicate a click or text.
+    this.#ownerFrames.delete(tabId);
+    if (input.action === "click" && Number.isFinite(input.x) && Number.isFinite(input.y) &&
+      input.x! >= 0 && input.x! < frame.width && input.y! >= 0 && input.y! < frame.height) {
+      await page.mouse.click(input.x!, input.y!);
+    } else if (input.action === "text" && typeof input.text === "string" && input.text.length <= 4096) {
+      const editable = await page.evaluate(() => {
+        const e = document.activeElement;
+        return !!e && (e instanceof HTMLTextAreaElement || e instanceof HTMLInputElement && !["file", "hidden", "button", "submit", "checkbox", "radio"].includes(e.type) || e instanceof HTMLElement && e.isContentEditable);
+      });
+      if (!editable || this.#tabs.get(tabId) !== page || page.isClosed() || page.url() !== frame.url ||
+          (this.#pageRevisions.get(page) ?? 0) !== frame.revision || performance.now() - frame.created > 30_000) {
+        throw new ControlError("STALE_ELEMENT", "The selected field changed; refresh the owner view before input");
+      }
+      await page.keyboard.insertText(input.text);
+    } else if (input.action === "key" && ["Enter", "Tab", "Backspace", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(input.key ?? "")) {
+      await page.keyboard.press(input.key!);
+    } else if (input.action === "scroll" && Number.isFinite(input.deltaY) && Math.abs(input.deltaY!) <= 1000) {
+      await page.mouse.wheel(0, input.deltaY!);
+    } else throw new Error("Unsupported owner input");
+    if (sanitizeOrigin(page.url()) !== expectedOrigin) throw new ControlError("UNEXPECTED_ORIGIN", "The approved tab changed site; do not replay input");
+  }
 
   async navigate(tabId: string, url: string, expectedOrigin?: string): Promise<BrowserTab> {
     const page = await this.#page(tabId); if (expectedOrigin && sanitizeOrigin(url) !== sanitizeOrigin(expectedOrigin)) throw new ControlError("UNEXPECTED_ORIGIN", "Navigation target does not match expected origin");

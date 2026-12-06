@@ -369,4 +369,27 @@ describe("tab enumeration isolation", () => {
     } finally { release?.("Late utility"); }
   });
 
+  it("does not type into a replacement document at the same URL after the editable check", async () => {
+    const page = Object.assign(new FixturePage(0), {
+      screenshot: vi.fn().mockResolvedValue(Buffer.from("synthetic owner frame")),
+      keyboard: { insertText: vi.fn().mockResolvedValue(undefined) },
+    });
+    const { browser } = await fixture([page]);
+    page.evaluate.mockResolvedValueOnce({ width: 800, height: 600 });
+    const frame = await browser.ownerView("tab-1", "https://fixture.invalid");
+    const originalUrl = page.url();
+    page.evaluate.mockImplementationOnce(async () => {
+      // A reload can replace the document without changing its URL.
+      // Deliver the lifecycle event while ownerInput awaits editable state.
+      page.emit("framenavigated", page);
+      return true;
+    });
+
+    await expect(browser.ownerInput("tab-1", "https://fixture.invalid", {
+      frameId: frame.frameId, action: "text", text: "synthetic owner text",
+    })).rejects.toMatchObject({ code: "STALE_ELEMENT" });
+    expect(page.url()).toBe(originalUrl);
+    expect(page.keyboard.insertText).not.toHaveBeenCalled();
+  });
+
 });

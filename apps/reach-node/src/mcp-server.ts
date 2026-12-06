@@ -1,4 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { browserOwnerBinding } from "./browser-owner-http.js";
+import { runAuditedTool } from "./tool-result.js";
 
 import type { VerifiedRequestAuth } from "./auth.js";
 import { WorkspacePolicy, hostExecutionTools } from "./workspace-policy.js";
@@ -90,6 +93,18 @@ export function createMcpServer(config: AppConfig, services: McpServices, reques
 
   registerReachPreflight(server, config, services, requestAuth);
   registerWorkspaceDiagnostics(server, config, services, requestAuth);
+  if (config.browserTakeoverEnabled) {
+    server.registerTool("browser_owner_link", {
+      description: "Prepare a credential-free owner-browser link for an existing control_begin task and exact managed Chrome tab. The immutable plan must include the expected post-login title and a unique accountControl marker. The owner signs in directly with the device approval key; never put that key, passwords, or OTPs in chat. This tool does not grant owner control or perform login. After the owner returns control, resume the same jobId with control_run; do not repeat completed effects. Existing personal browser attachments and cross-origin sign-in are not supported in this preview.",
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      inputSchema: { jobId: z.uuid(), tabId: z.string().min(1).max(128), session: z.literal("managed") },
+    }, target => runAuditedTool(services.fileService.audit, "browser_owner_link", async () => {
+      const scope = await browserOwnerBinding(config, services).resolve(target);
+      const url = new URL("/owner/browser/", config.publicUrl ?? `http://${config.host}:${config.port}`);
+      url.search = new URLSearchParams({ job: target.jobId, tab: target.tabId, session: target.session }).toString();
+      return { ownerUrl: url.href, jobId: scope.jobId, origin: scope.origin, localOnly: !config.publicUrl, controlGranted: false };
+    }));
+  }
   registerAuthTools(server, config, services, requestAuth, exposeHostExecution);
   registerGoalReconciliation(server, config, services, policy, requestAuth);
   if (services.goals) registerReachGoalTools(server, services.goals);

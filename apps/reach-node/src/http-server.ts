@@ -2,6 +2,9 @@ import { REACH_HTTP_CONTRACT_VERSION, REACH_NODE_PACKAGE_VERSION } from "./runti
 import { readReachBuildIdentity } from "./reach-build-identity.js";
 import { boundedReadOnlyProbe } from "./read-only-probe.js";
 import { ReachRequestAdmissionFence } from "./reach-request-admission.js";
+import { BrowserTakeoverController, assertBrowserTakeoverDisabledIsSafe } from "./browser-takeover-controller.js";
+import { browserOwnerBinding, browserOwnerRouter } from "./browser-owner-http.js";
+import { dispatchBrowserAgentRequest, fenceBrowserAgentResponse, mcpRequestMayHaveEffects, runBrowserAgentRequest } from "./browser-agent-request.js";
 import { inspectDurableControlEffects } from "./reach-maintenance-evidence.js";
 import { closeTaskAccessProbes, openTaskAccessProbes, taskAccessProbeStatus } from "./task-access-isolation.js";
 import { registerControlWorkflow } from "./control-workflow.js";
@@ -36,6 +39,8 @@ export interface RunningHttpServer {
   close: () => Promise<void>;
   /** In-process test inspection only; NOT permission to activate a live service switch. */
   admission: ReachRequestAdmissionFence;
+  /** Optional owner-only source preview; no owner transitions through MCP. */
+  takeover?: BrowserTakeoverController;
 }
 
 function rpcError(response: Response, status: number, message: string): void {
@@ -70,11 +75,16 @@ export async function startHttpServer(
   config: AppConfig,
   services: McpServices,
 ): Promise<RunningHttpServer> {
+  if (!config.browserTakeoverEnabled) await assertBrowserTakeoverDisabledIsSafe(config.reachStateDirectory);
+  if (config.browserTakeoverEnabled && (!config.oauthApprovalKey || !services.browser || !services.computer)) {
+    throw new Error("Browser takeover requires desktop capabilities and a device owner approval key");
+  }
   // Inspect the actual running package once. Unsigned BUILD.json is only
   // provenance evidence, never an assertion that deployment is certified.
   const runtimeBuild = await readReachBuildIdentity();
   openTaskAccessProbes(services.fileService);
   const app = express();
+  let takeover: BrowserTakeoverController | undefined;
   // Installed only after the live services are initialized. The fixture gate
   // fails closed until the server owns its own idle inspection.
   let trustedFixtureIdleProbe: (() => Promise<boolean>) | undefined;
@@ -125,6 +135,19 @@ export async function startHttpServer(
     oauthRequestId.run(requestId, next);
   });
   app.use(createHostValidation(config));
+  // Count the whole agent response, including auth, serialization, file/exec and
+  // direct native/OCU handlers. Only separately authenticated owner routes bypass
+  // this fence. A tool wrapper alone cannot establish a private login interval.
+  app.use((request, response, next) => {
+    if (!takeover || request.path === "/health" || request.path === "/health/auth" ||
+      request.path === "/owner/browser" || request.path.startsWith("/owner/browser/")) { next(); return; }
+    if (!fenceBrowserAgentResponse(takeover, request, response)) {
+      response.set("Cache-Control", "no-store").set("Retry-After", "2").status(423)
+        .json({ error: "BROWSER_OWNER_CONTROL", message: "The owner controls the browser. Resume the same task after verification; do not repeat effects." });
+      return;
+    }
+    next();
+  });
   // The same synchronous fence covers MCP, Console, OAuth and public routes.
   // Health remains readable during a fixture maintenance inspection. This is
   // NOT an OS-wide service-switch lock or proof that detached runners are idle.
@@ -186,7 +209,11 @@ export async function startHttpServer(
     });
     app.use(mcpAuthRouter(oauthRouterOptions));
   }
-  const authenticate = createBearerAuth(config, oauthProvider);
+  const verifyBearer = createBearerAuth(config, oauthProvider);
+  const authenticate: express.RequestHandler = (request, response, next) => verifyBearer(request, response, error => {
+    if (error) { next(error); return; }
+    if (dispatchBrowserAgentRequest(request, response, false)) next();
+  });
   const parseMcpJson = express.json({ limit: config.maxRequestBody });
 
   const serverProfile = reachCapabilityProfile(config) === "server";
@@ -203,6 +230,23 @@ export async function startHttpServer(
   services.nodeIdentity = reachNodes?.identity();
   const reachGoals = reachJobs && reachNodes ? new ReachGoalStore(config.reachStateDirectory, reachJobs, reachNodes.identity()) : undefined;
   services.goals = reachGoals;
+  if (config.browserTakeoverEnabled) {
+    // The callbacks receive original ports. Only this owner router can return a
+    // private frame/input result, and it never logs or records entered values.
+    const binding = browserOwnerBinding(config, services);
+    takeover = await BrowserTakeoverController.open(config.reachStateDirectory, {
+      inspectIdle: async () => {
+        if (!reachJobs || pendingResume || activeMcpRequests > 0) return false;
+        const probes = taskAccessProbeStatus(services.fileService);
+        if (probes.active || probes.queued || probes.unreaped || services.processManager.list().some(p => p.running)) return false;
+        if (reachJobs.list().some(job => job.status === "running" || job.status === "interrupted" || job.recovery === "unverified")) return false;
+        return await boundedReadOnlyProbe(() => inspectDurableControlEffects(config.reachStateDirectory)) === "idle";
+      },
+      inspectBinding: binding.inspect,
+      verifyAuthenticated: binding.verified,
+    });
+    app.use("/owner/browser", browserOwnerRouter(config, takeover, binding));
+  }
   trustedFixtureIdleProbe = async () => {
     // This check is for disposable Vitest Node instances only. It is NOT a
     // cross-process lease, and cannot authorize an operational update.
@@ -237,34 +281,36 @@ export async function startHttpServer(
       services.fileService.policy?.mode ?? "legacy-unrestricted",
     );
   } catch (error) { await reachJobs?.close(); throw error; }
-  app.get("/api/reach/restart-impact", authenticate, async (_request, response) => {
-    response.set("Cache-Control", "no-store");
-    // A snapshot is diagnostic evidence, NOT an exclusive service-idle lock.
-    // Never silently hide a browser probe failure or an active job that lacks a
-    // durable runner ID: either condition must block unattended activation.
-    const browser = services.browser ? await boundedReadOnlyProbe(() => services.browser!.status()) : undefined;
-    const jobs = reachJobs?.list();
-    const durableControlEffects = await boundedReadOnlyProbe(
-      () => inspectDurableControlEffects(config.reachStateDirectory),
-    ) ?? "unavailable";
-    response.json({
-      observedAt: new Date().toISOString(),
-      atomicSnapshot: false,
-      idleConfirmed: false,
-      activeMcpRequests,
-      backgroundReconciliationActive: Boolean(pendingResume),
-      taskAccessProbes: taskAccessProbeStatus(services.fileService),
-      jobInspectionAvailable: Boolean(jobs),
-      // Status only. Never expose a job path, claim body, or an account identifier.
-      durableControlEffects,
-      browserInspectionAvailable: !services.browser || Boolean(browser),
-      browserConfigured: Boolean(services.browser),
-      managedProcesses: services.processManager.list().filter(p => p.running)
-        .map(({ sessionId, pid, startedAt }) => ({ sessionId, pid, startedAt })),
-      managedBrowser: !services.browser ? false : browser ? browser.managed && browser.running : null,
-      durableJobs: (jobs ?? []).filter(job => job.status === "running")
-        .map(job => ({ id: job.id, runId: job.runId ?? null })),
-    });
+  app.get("/api/reach/restart-impact", authenticate, (request, response, next) => {
+    void runBrowserAgentRequest(request, response, async () => {
+      response.set("Cache-Control", "no-store");
+      // A snapshot is diagnostic evidence, NOT an exclusive service-idle lock.
+      // Never silently hide a browser probe failure or an active job that lacks a
+      // durable runner ID: either condition must block unattended activation.
+      const browser = services.browser ? await boundedReadOnlyProbe(() => services.browser!.status()) : undefined;
+      const jobs = reachJobs?.list();
+      const durableControlEffects = await boundedReadOnlyProbe(
+        () => inspectDurableControlEffects(config.reachStateDirectory),
+      ) ?? "unavailable";
+      response.json({
+        observedAt: new Date().toISOString(),
+        atomicSnapshot: false,
+        idleConfirmed: false,
+        activeMcpRequests,
+        backgroundReconciliationActive: Boolean(pendingResume),
+        taskAccessProbes: taskAccessProbeStatus(services.fileService),
+        jobInspectionAvailable: Boolean(jobs),
+        // Status only. Never expose a job path, claim body, or an account identifier.
+        durableControlEffects,
+        browserInspectionAvailable: !services.browser || Boolean(browser),
+        browserConfigured: Boolean(services.browser),
+        managedProcesses: services.processManager.list().filter(p => p.running)
+          .map(({ sessionId, pid, startedAt }) => ({ sessionId, pid, startedAt })),
+        managedBrowser: !services.browser ? false : browser ? browser.managed && browser.running : null,
+        durableJobs: (jobs ?? []).filter(job => job.status === "running")
+          .map(job => ({ id: job.id, runId: job.runId ?? null })),
+      });
+    }, false).catch(next);
   });
 
   if (reachJobs && reachNodes) {
@@ -336,6 +382,7 @@ export async function startHttpServer(
   });
 
   const postHandler = async (request: Request, response: Response): Promise<void> => {
+    if (!dispatchBrowserAgentRequest(request, response, false)) return;
     // ChatGPT sends the 2026-07-28 protocol header, newer than this SDK's
     // current HTTP transport allowlist. Normalize only this known version to
     // a supported transport version; the SDK still negotiates its actual
@@ -371,6 +418,12 @@ export async function startHttpServer(
         console.error("MCP transport error:", errorMessage(error));
       };
       await server.connect(transport);
+      if (!dispatchBrowserAgentRequest(request, response, mcpRequestMayHaveEffects(request.body))) {
+        await closeRequest();
+        return;
+      }
+      // SDK close aborts its signal, not the underlying tool promise. Preserve
+      // the uncertain-effect hold on disconnect even if transport work returns.
       await transport.handleRequest(request, response, request.body);
     } catch (error) {
       console.error("MCP POST failed:", errorMessage(error));
@@ -429,13 +482,21 @@ export async function startHttpServer(
     if (pendingResume) return;
     const release = admission.enter();
     if (!release) return;
+    const releaseTakeover = takeover?.enterAgentRequest();
+    if (takeover && !releaseTakeover) { release(); return; }
     pendingResume = Promise.resolve().then(resume)
       .catch(() => console.error("Control repair reconciliation failed"))
-      .finally(() => { pendingResume = undefined; release(); });
+      .finally(() => { pendingResume = undefined; releaseTakeover?.(); release(); });
   }, 2000).unref() : undefined;
   // Opt-in P2 receipt observation is bounded by the same admission fence as
   // MCP/Console requests. It does not dispatch jobs or use the model.
-  reachGoals?.startAuthorizedContinuation(() => admission.enter());
+  reachGoals?.startAuthorizedContinuation(() => {
+    const release = admission.enter();
+    if (!release) return;
+    const releaseTakeover = takeover?.enterAgentRequest();
+    if (takeover && !releaseTakeover) { release(); return; }
+    return () => { releaseTakeover?.(); release(); };
+  });
   const authCheckInterval = oauthProvider ? setInterval(checkAuth, 30_000).unref() : undefined;
   const close = async (): Promise<void> => {
     clearInterval(resumeInterval);
@@ -462,8 +523,9 @@ export async function startHttpServer(
         }
       });
     });
+    await takeover?.close();
     await new Promise<void>((resolve) => setImmediate(resolve));
   };
 
-  return { httpServer, close, admission };
+  return { httpServer, close, admission, ...(takeover ? { takeover } : {}) };
 }

@@ -154,6 +154,7 @@ Supported test detection: npm, pnpm, bun, pytest, Cargo, and Go.
 
 - **ChatGPT → Mac:** authenticated file, command, browser, and macOS controls, subject to each Mac's permissions.
 - **Noninteractive Git authentication (source preview):** [inspect the approved repository route](docs/NONINTERACTIVE_AUTH.md) before authentication, suppress inherited credential helpers in autonomous child processes, and keep repeated failures from prompting again. Device deployment and full field acceptance are tracked separately.
+- **Private browser handoff (opt-in source preview):** [sign in directly to an approved managed Chrome tab](docs/BROWSER_OWNER_HANDOFF.md), then return the same task to the assistant. Owner authentication and device acceptance are separate from the normal MCP connection.
 - **Persistent project approval:** an owner can [approve an exact project once](docs/WORKSPACE_AUTHORIZATION.md), inspect the blocking layer, and revoke access without recreating the MCP connection.
 - **Limited Persistent Goals:** observe an *already authorized* background job, restore its status after reconnect, and verify file evidence.
 - **Linux server prerelease ([v0.3.0-linux.1](https://github.com/Krako-Labs/kora-reach/releases/tag/v0.3.0-linux.1)):** authenticated files, commands, local tasks and persistent jobs without a desktop or Docker. The first real [ChatGPT Web-to-Linux canary passed](docs/LINUX_WEB_MCP_CANARY.md); see [Linux install and diagnostics](docs/LINUX_SETUP.md).

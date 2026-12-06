@@ -12,6 +12,11 @@ export interface BrowserTabObservation {
 }
 
 export interface BrowserPort {
+  /** Owner-only transport. Never register these methods as ordinary MCP tools. */
+  /** Opaque SHA-256 of the attested managed profile, browser generation and exact CDP target. */
+  ownerIdentity?(tabId: string): Promise<string>;
+  ownerView?(tabId: string, expectedOrigin: string): Promise<{ data: string; mimeType: "image/png"; width: number; height: number; frameId: string }>;
+  ownerInput?(tabId: string, expectedOrigin: string, input: { frameId: string; action: "click" | "text" | "key" | "scroll"; x?: number; y?: number; text?: string; key?: string; deltaY?: number }): Promise<void>;
   observeGoalPage?(tabId: string, action: GoalBrowserAction): Promise<GoalObservation>;
   reconcileGoalPage?(tabId: string, action: GoalBrowserAction, claim: () => Promise<boolean>, authorize: (network?: boolean) => Promise<void>): Promise<GoalObservation>;
   managedPid?(): number | undefined;
