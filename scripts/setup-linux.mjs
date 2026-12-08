@@ -189,12 +189,22 @@ async function validateLinuxPackageIdentity(root, architecture) {
       manifest = JSON.parse(await fd.readFile("utf8"));
     } finally { await fd.close(); }
   } catch { throw Error("Linux package identity invalid."); }
+  // Match the shipped runtime's identity contract before creating install state.
+  // Authenticity still requires an externally pinned archive digest.
+  // Keep this literal aligned with runtime-versions.ts (covered by the setup test).
+  // Do not derive the expected version from mutable archive package metadata.
+  const expectedPackageVersion = "0.2.0";
+  const hex = (value, pattern) => typeof value === "string" && pattern.test(value);
   if (!manifest || manifest.format !== 1 || manifest.preview !== true || manifest.productionCertified !== false ||
+      typeof manifest.dirty !== "boolean" ||
+      !["git-worktree", "operator-supplied-snapshot"].includes(manifest.provenanceSource) ||
+      manifest.nodePackageVersion !== expectedPackageVersion ||
+      typeof manifest.nodeVersion !== "string" || manifest.nodeVersion.length < 1 || manifest.nodeVersion.length > 50 ||
       !["server", "server-mail"].includes(manifest.packageProfile) ||
       manifest.includesMail !== (manifest.packageProfile === "server-mail") ||
-      !(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).test(manifest.baseGitSha ?? "") ||
-      !/^[a-f0-9]{64}$/.test(manifest.sourceContentSha256 ?? "") ||
-      !/^[a-f0-9]{64}$/.test(manifest.compiledRuntimeSha256 ?? "")) {
+      !hex(manifest.baseGitSha, /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) ||
+      !hex(manifest.sourceContentSha256, /^[a-f0-9]{64}$/) ||
+      !hex(manifest.compiledRuntimeSha256, /^[a-f0-9]{64}$/)) {
     throw Error("Linux package identity invalid.");
   }
   if (manifest.platform !== "linux" || manifest.architecture !== architecture)

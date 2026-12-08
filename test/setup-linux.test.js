@@ -23,6 +23,7 @@ async function fixture() {
   await mkdir(path.join(node, "dist/src"), { recursive: true });
   await mkdir(path.join(node, "node_modules/@modelcontextprotocol/sdk"), { recursive: true });
   await writeFile(path.join(node, "package-lock.json"), "{}\n");
+  await writeFile(path.join(node, "package.json"), JSON.stringify({ version: "0.2.0" }));
   await mkdir(path.join(node, "scripts"), { recursive: true });
   await writeFile(path.join(node, "scripts/build-server.mjs"), "// source fixture\n");
   await writeFile(path.join(node, "dist/src/server.js"), "// isolated setup fixture\n");
@@ -246,6 +247,10 @@ test("a runtime-only package rejects mail selection before creating private stat
 
 // Synthetic dry runs only: no service, credential, or package startup.
 test("Linux package admission rejects foreign, wrong-CPU and missing identities before writes", async () => {
+  // The valid fixture follows the compiled runtime version contract, not archive metadata.
+  const runtimeVersions = await readFile(new URL("../apps/reach-node/src/runtime-versions.ts", import.meta.url), "utf8");
+  const runtimeVersion = runtimeVersions.match(/^export const REACH_NODE_PACKAGE_VERSION = "([^"]+)";$/m)?.[1];
+  assert.ok(runtimeVersion, "runtime version declaration");
   const scenarios = [
     { name: "generic", file: "BUILD.json", value: { platform: "darwin", architecture: "arm64" }, message: /not Linux server archives/ },
     { name: "wrong-os", file: "PREVIEW_BUILD.json", override: { platform: "darwin" }, message: /OS or CPU architecture/ },
@@ -253,15 +258,24 @@ test("Linux package admission rejects foreign, wrong-CPU and missing identities 
     { name: "missing", message: /identity missing/ },
     { name: "invalid", file: "PREVIEW_BUILD.json", value: {}, message: /identity invalid/ },
     { name: "symlink", file: "PREVIEW_BUILD.json", override: {}, symlink: true, message: /identity invalid/ },
+    { name: "missing-dirty", file: "PREVIEW_BUILD.json", override: { dirty: undefined }, message: /identity invalid/ },
+    { name: "wrong-provenance", file: "PREVIEW_BUILD.json", override: { provenanceSource: "unknown" }, message: /identity invalid/ },
+    { name: "wrong-version", file: "PREVIEW_BUILD.json", override: { nodePackageVersion: "99.0.0" }, message: /identity invalid/ },
+    { name: "paired-wrong-version", file: "PREVIEW_BUILD.json", override: { nodePackageVersion: "99.0.0" }, packageVersion: "99.0.0", message: /identity invalid/ },
+    { name: "array-digest", file: "PREVIEW_BUILD.json", override: { sourceContentSha256: ["b".repeat(64)] }, message: /identity invalid/ },
+    { name: "missing-node-version", file: "PREVIEW_BUILD.json", override: { nodeVersion: undefined }, message: /identity invalid/ },
     { name: "correct", file: "PREVIEW_BUILD.json", override: {} },
+    { name: "valid-dirty-preview", file: "PREVIEW_BUILD.json", override: { dirty: true, provenanceSource: "operator-supplied-snapshot" } },
   ];
   for (const scenario of scenarios) {
     const f = await fixture();
     try {
       await rm(path.join(f.root, "apps/reach-node/scripts/build-server.mjs"));
+      if (scenario.packageVersion) await writeFile(path.join(f.root, "apps/reach-node/package.json"), JSON.stringify({ version: scenario.packageVersion }));
       if (scenario.file) {
         const manifest = { format: 1, preview: true, productionCertified: false, packageProfile: "server", includesMail: false,
           platform: "linux", architecture: process.arch, baseGitSha: "a".repeat(40),
+          dirty: false, provenanceSource: "git-worktree", nodePackageVersion: runtimeVersion, nodeVersion: "22.16.0",
           sourceContentSha256: "b".repeat(64), compiledRuntimeSha256: "c".repeat(64), ...scenario.override };
         const target = path.join(f.root, scenario.file);
         if (scenario.symlink) {
