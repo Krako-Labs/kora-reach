@@ -24,11 +24,11 @@ async function fixture() {
   };
   for(const [name,value] of Object.entries(files)) await writeFile(path.join(state,name),value,{mode:0o600});
   const nodeDir=path.join(candidate,"apps/reach-node");await mkdir(path.join(nodeDir,"dist/src"),{recursive:true});
-  const pkg={name:"reach-node-fixture",version:"0.1.0",private:true,type:"module"};
+  const pkg={name:"reach-node-fixture",version:"0.2.0",private:true,type:"module"};
   await writeFile(path.join(nodeDir,"package.json"),JSON.stringify(pkg));
   await writeFile(path.join(nodeDir,"package-lock.json"),JSON.stringify({name:pkg.name,version:pkg.version,lockfileVersion:3,requires:true,packages:{"":{name:pkg.name,version:pkg.version}}}));
   await writeFile(path.join(nodeDir,"dist/src/server.js"),"console.log('safe fixture')\n");
-  await writeFile(path.join(candidate,"BUILD.json"),JSON.stringify({format:1,commit,nodePackageVersion:pkg.version,platform:process.platform,architecture:process.arch,entrypoint:"apps/reach-node/dist/src/server.js",productionCertified:false}));
+  await writeFile(path.join(candidate,"BUILD.json"),JSON.stringify({format:1,commit,nodePackageVersion:pkg.version,kind:"candidate",node:process.versions.node,platform:process.platform,architecture:process.arch,entrypoint:"apps/reach-node/dist/src/server.js",productionCertified:false}));
   return {home,state,candidate,installRoot,files,nodeDir};
 }
 async function unchanged(f) {
@@ -46,7 +46,7 @@ test("plan is read-only and never creates a staging directory",async()=>{
 test("staged production install preserves policies, token, OAuth, node id and Chrome choice",async()=>{
   const f=await fixture();const r=run(f,["--stage"]);
   assert.equal(r.status,0,r.stderr);assert.equal(JSON.parse(r.stdout).result,"staged");
-  const dest=path.join(f.installRoot,"releases",`${commit.slice(0,12)}-0.1.0`);
+  const dest=path.join(f.installRoot,"releases",`${commit.slice(0,12)}-0.2.0`);
   assert.equal(await readFile(path.join(dest,"apps/reach-node/dist/src/server.js"),"utf8"),"console.log('safe fixture')\n");
   assert.equal(JSON.parse(await readFile(path.join(dest,"STAGE.json"),"utf8")).activated,false);
   await assert.rejects(readFile(path.join(dest,"mcp-token")),{code:"ENOENT"});
@@ -67,13 +67,13 @@ test("refuses a staging path whose parent symlink redirects into live state",asy
 });
 test("refuses altered release instead of overwriting",async()=>{
   const f=await fixture();assert.equal(run(f,["--stage"]).status,0);
-  const dir=path.join(f.installRoot,"releases",`${commit.slice(0,12)}-0.1.0`);
+  const dir=path.join(f.installRoot,"releases",`${commit.slice(0,12)}-0.2.0`);
   await writeFile(path.join(dir,"apps/reach-node/dist/src/server.js"),"tampered");
   const r=run(f,["--stage"]);assert.notEqual(r.status,0);assert.match(r.stderr,/differs/);await unchanged(f);
 });
 test("refuses a modified installed dependency tree on idempotent staging",async()=>{
   const f=await fixture();assert.equal(run(f,["--stage"]).status,0);
-  const target=path.join(f.installRoot,"releases",`${commit.slice(0,12)}-0.1.0`,"apps/reach-node/node_modules");
+  const target=path.join(f.installRoot,"releases",`${commit.slice(0,12)}-0.2.0`,"apps/reach-node/node_modules");
   await mkdir(target,{recursive:true});await writeFile(path.join(target,"injected.js"),"untrusted");
   const r=run(f,["--stage"]);assert.notEqual(r.status,0);assert.match(r.stderr,/differs/);await unchanged(f);
 });
@@ -88,7 +88,7 @@ test("rejects forged build identity and missing server",async()=>{
   assert.notEqual(run(f,["--stage"]).status,0);await unchanged(f);
 });
 test("failed production npm ci rolls back partial staging, not original installation",async()=>{
-  const f=await fixture();const pkg={name:"reach-node-fixture",version:"0.1.0",private:true,dependencies:{"not-in-lockfile":"1.0.0"}};
+  const f=await fixture();const pkg={name:"reach-node-fixture",version:"0.2.0",private:true,dependencies:{"not-in-lockfile":"1.0.0"}};
   await writeFile(path.join(f.nodeDir,"package.json"),JSON.stringify(pkg));
   const r=run(f,["--stage"]);assert.notEqual(r.status,0);assert.match(r.stderr,/dependency install failed/);
   assert.deepEqual(await readdir(path.join(f.installRoot,"releases")),[]);
@@ -168,7 +168,7 @@ async function switchFixture() {
   await writeFile(path.join(f.home, '.reach-switch-qc-fixture'), fixtureMarker, { mode: 0o600 });
   const stage = run(f, ['--stage']);
   assert.equal(stage.status, 0, stage.stderr);
-  const stageDir = path.join(f.installRoot, 'releases', `${commit.slice(0,12)}-0.1.0`);
+  const stageDir = path.join(f.installRoot, 'releases', `${commit.slice(0,12)}-0.2.0`);
   return { ...f, stageDir };
 }
 test('fixture switch refuses to proceed without an exclusive admission gate', async () => {
@@ -209,7 +209,7 @@ test('isolated switch fixture changes node target then restores original state a
       observed = true;
       assert.equal(observedCommit, commit);
       assert.equal(JSON.parse(await readFile(path.join(f.state, 'settings.json'), 'utf8')).nodeDir, newNode);
-      assert.match(await readFile(path.join(f.state, 'start.sh'), 'utf8'), /\/releases\/aaaaaaaaaaaa-0.1.0\/apps\/reach-node/);
+      assert.match(await readFile(path.join(f.state, 'start.sh'), 'utf8'), /\/releases\/aaaaaaaaaaaa-0.2.0\/apps\/reach-node/);
       assert.notEqual(await readFile(path.join(f.state, 'start.sh'), 'utf8'), f.files['start.sh']);
     }
   });
@@ -423,7 +423,7 @@ test("stages the exact owner CLI and guide, and the CLI resolves its staged serv
   const f=await managementFixture();
   await writeFile(path.join(f.candidate,"scripts/not-part-of-node.mjs"),"unselected source\n");
   const r=run(f,["--stage"]);assert.equal(r.status,0,r.stderr);
-  const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0");
+  const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.2.0");
   for(const name of managementSupport) {
     assert.deepEqual(await readFile(path.join(dest,name)),await readFile(path.join(f.candidate,name)));
   }
@@ -458,7 +458,7 @@ for(const name of managementSupport) {
   });
   test("idempotent staging rejects modified "+name,async()=>{
     const f=await managementFixture();const first=run(f,["--stage"]);assert.equal(first.status,0,first.stderr);
-    const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0");
+    const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.2.0");
     const target=path.join(dest,name);
     await writeFile(target,"modified staged management support\n");
     const second=run(f,["--stage"]);assert.notEqual(second.status,0);assert.match(second.stderr,/differs/);
@@ -475,7 +475,7 @@ for(const directory of ["scripts","docs"]) {
   });
   test("idempotent staging rejects a management "+directory+" parent symlink",async()=>{
     const f=await managementFixture();const first=run(f,["--stage"]);assert.equal(first.status,0,first.stderr);
-    const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0");
+    const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.2.0");
     const target=path.join(dest,directory), outside=path.join(f.home,"stage-outside-"+directory);
     await rename(target,outside);await symlink(outside,target);
     const second=run(f,["--stage"]);assert.notEqual(second.status,0);assert.match(second.stderr,/ordinary directory/);
@@ -516,7 +516,7 @@ test("stages and executes the fixed task access runtime and binds worker integri
   const f=await taskAccessFixture();
   const planned=run(f);assert.equal(planned.status,0,planned.stderr);
   const initial=run(f,["--stage"]);assert.equal(initial.status,0,initial.stderr);
-  const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0");
+  const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.2.0");
   for(const key of ["supervisor","worker","protocol"])
     assert.deepEqual(await readFile(path.join(dest,taskAccessRuntime[key])),await readFile(path.join(f.candidate,taskAccessRuntime[key])));
   const executed=spawnSync(process.execPath,[path.join(dest,taskAccessRuntime.supervisor)],{encoding:"utf8",timeout:5000});
@@ -583,7 +583,7 @@ async function authManagementFixture() {
 test("stages the authentication recovery CLI with its service module and protects its identity",async()=>{
   const f=await authManagementFixture();
   const first=run(f,["--stage"]); assert.equal(first.status,0,first.stderr);
-  const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0");
+  const dest=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.2.0");
   for(const name of authManagementSupport)
     assert.deepEqual(await readFile(path.join(dest,name)),await readFile(path.join(f.candidate,name)));
   const result=spawnSync(process.execPath,[path.join(dest,"scripts/auth-state.mjs"),"status","--state-dir",f.state,
@@ -616,7 +616,7 @@ async function ownerGuideFixture() {
 test("owner handoff guide is staged byte-for-byte and included in payload identity",async()=>{
   const f=await ownerGuideFixture(), first=run(f,["--stage"]);
   assert.equal(first.status,0,first.stderr);
-  const target=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.1.0",ownerGuide);
+  const target=path.join(f.installRoot,"releases",commit.slice(0,12)+"-0.2.0",ownerGuide);
   assert.deepEqual(await readFile(target),await readFile(path.join(f.candidate,ownerGuide)));
   assert.equal(JSON.parse(run(f,["--stage"]).stdout).result,"already_staged");
   await writeFile(target,"modified staged guide\n");
@@ -648,5 +648,35 @@ test("upgrade package admission rejects wrong OS, wrong CPU and missing platform
     assert.match(r.stderr,/OS or CPU architecture/);
     await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});
     await unchanged(f);
+  }
+});
+
+test("upgrade admission matches runtime identity and rejects malformed candidates before staging",async()=>{
+  const source=await readFile(new URL("../apps/reach-node/src/runtime-versions.ts",import.meta.url),"utf8");
+  const expected=source.match(/^export const REACH_NODE_PACKAGE_VERSION = "([^"]+)";$/m)?.[1];
+  assert.ok(expected);
+  for(const scenario of [
+    {name:"valid"},
+    {name:"missing kind",patch:{kind:undefined}},
+    {name:"wrong kind",patch:{kind:"preview"}},
+    {name:"missing node",patch:{node:undefined}},
+    {name:"empty node",patch:{node:""}},
+    {name:"long node",patch:{node:"x".repeat(51)}},
+    {name:"non-string commit",patch:{commit:["a".repeat(40)]}},
+    {name:"paired wrong version",patch:{nodePackageVersion:"99.0.0"},version:"99.0.0"}
+  ]){
+    const f=await fixture(), file=path.join(f.candidate,"BUILD.json");
+    const build=JSON.parse(await readFile(file,"utf8"));
+    assert.equal(build.nodePackageVersion,expected);
+    if(scenario.version){
+      const pkgFile=path.join(f.nodeDir,"package.json"), pkg=JSON.parse(await readFile(pkgFile,"utf8"));
+      pkg.version=scenario.version;
+      await writeFile(pkgFile,JSON.stringify(pkg));
+    }
+    await writeFile(file,JSON.stringify({...build,...scenario.patch}));
+    const r=run(f);
+    if(scenario.name==="valid") assert.equal(r.status,0,r.stderr);
+    else {assert.notEqual(r.status,0,scenario.name);assert.match(r.stderr,/build identity invalid/);}
+    await assert.rejects(readdir(f.installRoot),{code:"ENOENT"});await unchanged(f);
   }
 });

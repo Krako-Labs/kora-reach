@@ -179,16 +179,18 @@ async function validateLinuxPackageIdentity(root, architecture) {
     } catch (error) { if (error.code !== "ENOENT") throw error; }
     throw Error("Linux package identity missing. Use a complete source checkout or native Linux preview archive.");
   }
-  let manifest;
-  try {
-    const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  async function readIdentityJson(filename) {
     try {
-      const info = await fd.stat();
-      if (!info.isFile() || info.nlink !== 1 || info.size < 2 || info.size > 1024 * 1024)
-        throw Error("Linux package identity invalid.");
-      manifest = JSON.parse(await fd.readFile("utf8"));
-    } finally { await fd.close(); }
-  } catch { throw Error("Linux package identity invalid."); }
+      const fd = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = await fd.stat();
+        if (!info.isFile() || info.nlink !== 1 || info.size < 2 || info.size > 1024 * 1024)
+          throw Error("Linux package identity invalid.");
+        return JSON.parse(await fd.readFile("utf8"));
+      } finally { await fd.close(); }
+    } catch { throw Error("Linux package identity invalid."); }
+  }
+  const manifest = await readIdentityJson(file);
   // Match the shipped runtime's identity contract before creating install state.
   // Authenticity still requires an externally pinned archive digest.
   // Keep this literal aligned with runtime-versions.ts (covered by the setup test).
@@ -209,6 +211,12 @@ async function validateLinuxPackageIdentity(root, architecture) {
   }
   if (manifest.platform !== "linux" || manifest.architecture !== architecture)
     throw Error("Linux package OS or CPU architecture does not match the runtime.");
+  // A valid preview manifest must describe the actual shipped package and lock root.
+  const pkg = await readIdentityJson(path.join(root, "apps/reach-node/package.json"));
+  const lock = await readIdentityJson(path.join(root, "apps/reach-node/package-lock.json"));
+  if (pkg?.version !== manifest.nodePackageVersion || lock?.version !== manifest.nodePackageVersion ||
+      lock?.packages?.[""]?.version !== manifest.nodePackageVersion)
+    throw Error("Linux package identity invalid: package or lock version mismatch.");
 }
 
 export async function setupLinux(args, context = {}) {

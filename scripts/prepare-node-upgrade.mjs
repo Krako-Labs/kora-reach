@@ -149,7 +149,11 @@ async function main() {
   // text as a path segment, even if BUILD.json repeats the same text.
   const validVersion=typeof pkg.version==="string" && pkg.version.length<=96 &&
     /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z][0-9A-Za-z.-]*)?$/.test(pkg.version);
-  if(!validVersion || build.format!==1 || !/^[a-f0-9]{40}$/.test(build.commit) || build.nodePackageVersion!==pkg.version ||
+  // Match the shipped runtime identity contract (version drift covered by tests).
+  const expectedPackageVersion="0.2.0";
+  if(!validVersion || pkg.version!==expectedPackageVersion || build.format!==1 ||
+    typeof build.commit!=="string" || !/^[a-f0-9]{40}$/.test(build.commit) || build.nodePackageVersion!==pkg.version ||
+    build.kind!=="candidate" || typeof build.node!=="string" || build.node.length<1 || build.node.length>50 ||
     build.entrypoint!=="apps/reach-node/dist/src/server.js" || build.productionCertified!==false) throw Error("Candidate build identity invalid");
   if (build.platform !== process.platform || build.architecture !== process.arch)
     throw Error("Candidate OS or CPU architecture does not match the runtime");

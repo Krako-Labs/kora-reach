@@ -264,6 +264,10 @@ test("Linux package admission rejects foreign, wrong-CPU and missing identities 
     { name: "paired-wrong-version", file: "PREVIEW_BUILD.json", override: { nodePackageVersion: "99.0.0" }, packageVersion: "99.0.0", message: /identity invalid/ },
     { name: "array-digest", file: "PREVIEW_BUILD.json", override: { sourceContentSha256: ["b".repeat(64)] }, message: /identity invalid/ },
     { name: "missing-node-version", file: "PREVIEW_BUILD.json", override: { nodeVersion: undefined }, message: /identity invalid/ },
+    { name: "package-mismatch", file: "PREVIEW_BUILD.json", packageVersion: "99.0.0", message: /version mismatch/ },
+    { name: "lock-mismatch", file: "PREVIEW_BUILD.json", lockVersion: "99.0.0", message: /version mismatch/ },
+    { name: "lock-root-mismatch", file: "PREVIEW_BUILD.json", lockRootVersion: "99.0.0", message: /version mismatch/ },
+    { name: "package-and-lock-mismatch", file: "PREVIEW_BUILD.json", packageVersion: "99.0.0", lockVersion: "99.0.0", lockRootVersion: "99.0.0", message: /version mismatch/ },
     { name: "correct", file: "PREVIEW_BUILD.json", override: {} },
     { name: "valid-dirty-preview", file: "PREVIEW_BUILD.json", override: { dirty: true, provenanceSource: "operator-supplied-snapshot" } },
   ];
@@ -271,7 +275,10 @@ test("Linux package admission rejects foreign, wrong-CPU and missing identities 
     const f = await fixture();
     try {
       await rm(path.join(f.root, "apps/reach-node/scripts/build-server.mjs"));
-      if (scenario.packageVersion) await writeFile(path.join(f.root, "apps/reach-node/package.json"), JSON.stringify({ version: scenario.packageVersion }));
+      await writeFile(path.join(f.root, "apps/reach-node/package.json"), JSON.stringify({ version: scenario.packageVersion ?? runtimeVersion }));
+      await writeFile(path.join(f.root, "apps/reach-node/package-lock.json"), JSON.stringify({
+        version: scenario.lockVersion ?? runtimeVersion, packages: { "": { version: scenario.lockRootVersion ?? runtimeVersion } }
+      }));
       if (scenario.file) {
         const manifest = { format: 1, preview: true, productionCertified: false, packageProfile: "server", includesMail: false,
           platform: "linux", architecture: process.arch, baseGitSha: "a".repeat(40),
