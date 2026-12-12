@@ -36,11 +36,25 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: apps/reach-node/package-lock.json
+      - name: Check POSIX transfer prerequisites
+        run: |
+          if ! command -v rsync >/dev/null; then sudo apt-get update && sudo apt-get install -y rsync; fi
+          rsync --version | head -1 | grep -E 'version 3\.'
+          python3 --version
+          test "$(id -u)" -ne 0
       - name: Install build and test dependencies
         working-directory: apps/reach-node
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: CLI and Linux installer checks
         run: npm run check
+      - name: Prepare loopback SSH and DNS test tools
+        shell: bash
+        run: |
+          if [[ ! -x /usr/bin/dig || ! -x /usr/sbin/sshd ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install --no-install-recommends -y dnsutils openssh-server
+          fi
+          if [[ ! -d /run/sshd ]]; then sudo install -d -m 0755 /run/sshd; fi
       - name: Seed a stale desktop build fixture
         run: |
           mkdir -p apps/reach-node/dist/src

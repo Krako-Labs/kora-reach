@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, realpath } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, realpath, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import type { AddressInfo } from "node:net";
@@ -9,7 +9,7 @@ import { createServices } from "../src/mcp-server.js";
 
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
-interface Job { output: string; id: string; runId: string; status: string; recovery: string; artifacts: Array<{ id: string; name: string }> }
+interface Job { output: string; id: string; runId: string; status: string; recovery: string; artifactDiscovery?: { state: string }; artifacts: Array<{ id: string; name: string }> }
 async function fixture(allowExecution: boolean, accessMode: "restricted" | "full" = "restricted") {
   const root = await mkdtemp(path.join(os.tmpdir(), "reach-policy-http-")); roots.push(root);
   const workspace = path.join(root, "workspace"), outside = path.join(root, "outside");
@@ -54,6 +54,50 @@ async function fixture(allowExecution: boolean, accessMode: "restricted" | "full
 }
 
 describe("workspace policy over real HTTP", () => {
+  it("stages new bytes within the workspace while original delivery remains pending", async () => {
+    const f = await fixture(false);
+    const intended = path.join(f.outside, "original.txt");
+    await writeFile(intended, "keep");
+    await f.start();
+    try {
+      expect((await f.tool("write_file", { path: intended, content: "abc" })).isError).toBe(true);
+      const results = await Promise.all([
+        f.tool("stage_new_file", { content: "abc" }),
+        f.tool("stage_new_file", { content: "YWJj", encoding: "base64" }),
+      ]);
+      const names = [];
+      for (const result of results) {
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          status: "staged", delivery: "pending", bytesWritten: 3,
+          sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        });
+        const staged = result.structuredContent!.path as string;
+        expect(path.dirname(staged)).toBe(await realpath(f.workspace));
+        expect(await readFile(staged, "utf8")).toBe("abc");
+        if (process.platform !== "win32") expect((await stat(staged)).mode & 0o777).toBe(0o600);
+        names.push(path.basename(staged));
+      }
+      expect(new Set(names).size).toBe(2);
+      expect((await readdir(f.workspace)).sort()).toEqual(names.sort());
+      expect(await readFile(intended, "utf8")).toBe("keep");
+    } finally { await f.close(); }
+  });
+
+  it("refuses to stage through a default workspace symlink outside the approved root", async () => {
+    const f = await fixture(false);
+    const redirected = path.join(f.workspace, "redirected");
+    await symlink(f.outside, redirected, "dir");
+    f.config.defaultCwd = redirected;
+    await f.start();
+    try {
+      const result = await f.tool("stage_new_file", { content: "private" });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent?.errorDetails).toMatchObject({ code: "WORKSPACE_DENIED" });
+      expect(await readdir(f.outside)).toEqual([]);
+    } finally { await f.close(); }
+  });
+
   it("rejects control begin, dispatch, background queue and repair under disabled execution", async () => {
     const f = await fixture(false);
     await f.start();
@@ -124,6 +168,7 @@ describe("workspace policy over real HTTP", () => {
       expect((await f.api("/api/reach/jobs", { command: "printf forbidden > marker.txt" })).status).toBe(403);
       for (const [name, args] of [
         ["exec_command", { cmd: "printf forbidden > marker.txt" }],
+        ["reach_auth_preflight", { projectPath: f.workspace, requestedCapability: "read", taskId: "denied-auth-probe" }],
         ["run_script", { runtime: "bash", script: "printf forbidden > marker.txt" }],
         ["write_stdin", { sessionId: "d4c13a16-c257-4abc-9cbf-1967be272c44", chars: "secret-input" }],
         ["apply_patch", { patch: "not-a-patch" }],
@@ -178,8 +223,9 @@ describe("workspace policy over real HTTP", () => {
       const created = await f.api("/api/reach/jobs", { command: "printf artifact > output.txt" });
       expect(created.status).toBe(201);
       const source = (await created.json() as { job: Job }).job;
-      const terminal = await f.wait(source.id, "succeeded");
-      const artifactId = terminal.artifacts.find(a => a.name === "output.txt")!.id;
+      await f.wait(source.id, "succeeded");
+      const discovered = await f.wait(source.id, "succeeded", job => job.artifactDiscovery?.state === "available");
+      const artifactId = discovered.artifacts.find(a => a.name === "output.txt")!.id;
       const nodeId = ((await (await f.api("/api/reach/node")).json()) as { node: { id: string } }).node.id;
       const session = await f.api("/api/reach/preview-session", {});
       const cookie = session.headers.get("set-cookie")!.split(";")[0]!;
@@ -247,7 +293,8 @@ describe("workspace policy over real HTTP", () => {
     let live: Job | undefined;
     try {
       const finished = (await (await f.api("/api/reach/jobs", { command: "printf once >> launches.txt" })).json() as { job: Job }).job;
-      const finishedJob = await f.wait(finished.id, "succeeded");
+      await f.wait(finished.id, "succeeded");
+      const finishedJob = await f.wait(finished.id, "succeeded", job => job.artifactDiscovery?.state === "available");
       const created = await f.api("/api/reach/jobs", { command: "printf live >> launches.txt; printf ready; sleep 20" });
       live = (await created.json() as { job: Job }).job;
       await f.wait(live.id, "running", job => job.output.includes("ready"));
@@ -257,6 +304,11 @@ describe("workspace policy over real HTTP", () => {
       const recovered = await f.wait(live.id, "running");
       expect(recovered.runId).toBe(live.runId);
       expect(recovered.recovery).toBe("attached");
+      expect(recovered).toMatchObject({ contentAccess: "withheld", command: "", cwd: "", output: "", artifacts: [] });
+      const listed = (await f.tool("reach_job_list", {})).structuredContent;
+      expect(JSON.stringify(listed)).not.toContain("launches.txt");
+      const hidden = await f.tool("reach_job_status", { jobId: finished.id });
+      expect(hidden.structuredContent).toMatchObject({ job: { contentAccess: "withheld", status: "succeeded", output: "" } });
       const nodeId = ((await (await f.api("/api/reach/node")).json()) as { node: { id: string } }).node.id;
       const session = await f.api("/api/reach/preview-session", {});
       const cookie = session.headers.get("set-cookie")!.split(";")[0]!;

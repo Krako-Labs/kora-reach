@@ -1,8 +1,19 @@
 // Select one matching existing tab. Never launch a browser or create a profile.
 function run(args) {
-  const [bundle, wanted, origin, mode, pid] = args;
+  const [bundle, wanted, origin, mode, pid, excludedPid] = args;
   if (!["com.google.Chrome", "com.apple.Safari"].includes(bundle)) return "unsupported";
-  const app = Application(pid ? Number(pid) : bundle);
+  let selectedPid = pid ? Number(pid) : undefined;
+  if (mode === "discover" && excludedPid !== undefined) {
+    // An existing-session lookup must not read the separately managed browser.
+    ObjC.import("AppKit");
+    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(bundle).js
+      .map(candidate => Number(candidate.processIdentifier))
+      .filter(candidate => candidate !== Number(excludedPid));
+    if (!apps.length) return "[]";
+    if (apps.length !== 1) return "ambiguous_session";
+    selectedPid = apps[0];
+  }
+  const app = Application(selectedPid || bundle);
   if (!app.running()) return "not_running";
   const windows = app.windows();
   if (mode === "attest") {

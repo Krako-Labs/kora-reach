@@ -9,6 +9,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { verifiedOAuthUploadScope } from "../src/auth.js";
+import { ReachOAuthProvider } from "../src/oauth.js";
 import { loadConfig, type AppConfig } from "../src/config.js";
 import { startHttpServer, type RunningHttpServer } from "../src/http-server.js";
 import { createServices } from "../src/mcp-server.js";
@@ -193,15 +195,40 @@ describe("OAuth 2.1 MCP authorization", () => {
     expect(loginPage.headers.get("content-security-policy")).toContain(
       "form-action 'self' https://chatgpt.com",
     );
-    expect(await loginPage.text()).toContain("MCP 인증키");
+    expect(loginPage.headers.get("content-language")).toBe("en");
+    const loginHtml = await loginPage.text();
+    expect(loginHtml).toContain('<html lang="en">');
+    expect(loginHtml).toContain("Connect to KORA Reach");
+    expect(loginHtml).toContain("MCP approval key");
 
-    const rejectedLogin = await fetch(`${baseUrl}/authorize`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: form({ ...authorizationValues, access_key: "wrong-key" }),
-      redirect: "manual",
-    });
-    expect(rejectedLogin.status).toBe(401);
+    for (const [preference, language] of [
+      ["ko-KR, en;q=0.5", "ko"],
+      ["ko;q=0.2, en-US;q=0.9", "en"],
+      ["fr", "en"],
+    ] as const) {
+      const page = await fetch(`${baseUrl}/authorize?${form(authorizationValues)}`, {
+        headers: { "accept-language": preference },
+        redirect: "manual",
+      });
+      expect(page.status).toBe(200);
+      expect(page.headers.get("content-language")).toBe(language);
+      expect(await page.text()).toContain(language === "ko" ? "MCP 인증키" : "MCP approval key");
+    }
+
+    for (const [language, message] of [
+      ["en", "The approval key is incorrect."],
+      ["ko", "인증키가 올바르지 않습니다."],
+    ] as const) {
+      const rejectedLogin = await fetch(`${baseUrl}/authorize`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", "accept-language": language },
+        body: form({ ...authorizationValues, access_key: "wrong-key" }),
+        redirect: "manual",
+      });
+      expect(rejectedLogin.status).toBe(401);
+      expect(rejectedLogin.headers.get("content-language")).toBe(language);
+      expect(await rejectedLogin.text()).toContain(message);
+    }
 
     const approvedLogin = await fetch(`${baseUrl}/authorize`, {
       method: "POST",
@@ -248,6 +275,18 @@ describe("OAuth 2.1 MCP authorization", () => {
     try {
       const tools = await client.listTools();
       expect(tools.tools.some((tool) => tool.name === "run_script")).toBe(true);
+      const report = await client.callTool({ name: "reach_preflight", arguments: {} });
+      expect(report.structuredContent).toMatchObject({ authentication: {
+        method: "oauth", principalKind: "oauth_client", principalVerified: true, humanUserVerified: false,
+        scopesVerified: true, checkedScope: "mcp:tools", expiresAtUnixSeconds: expect.any(Number),
+      } });
+      const verified = await new ReachOAuthProvider(config).verifyAccessToken(tokens.access_token);
+      const checkpointScope = verified[verifiedOAuthUploadScope];
+      expect(checkpointScope).toMatch(/^[0-9a-f]{64}$/);
+      expect(JSON.stringify(tokens)).not.toContain(checkpointScope!);
+      for (const sensitive of [tokens.access_token, tokens.refresh_token, registered.client_id, checkpointScope!, "uploadCheckpointScope"]) {
+        expect(JSON.stringify(report)).not.toContain(sensitive);
+      }
     } finally {
       await transport.terminateSession();
       await client.close();

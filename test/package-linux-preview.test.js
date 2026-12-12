@@ -18,17 +18,38 @@ async function fixture() {
     "apps/reach-node/scripts/copy-assets.mjs": "// fixture asset copier\n",
     "apps/reach-node/scripts/build-server.mjs": "// fixture server builder\n",
     "apps/reach-node/scripts/build-ui.mjs": "// fixture UI builder\n",
+    "apps/reach-node/src/task-access-isolation.ts": "// fixture supervisor\n",
+    "apps/reach-node/src/task-access-worker.ts": "// fixture isolated worker\n",
+    "apps/reach-node/src/task-access-protocol.ts": "// fixture shared protocol\n",
+    "apps/reach-node/dist/src/task-access-isolation.js": "// fixture supervisor\n",
+    "apps/reach-node/dist/src/task-access-worker.js": "// fixture isolated worker\n",
+    "apps/reach-node/dist/src/task-access-protocol.js": "// fixture shared protocol\n",
     "apps/reach-node/src/server.ts": "export const fixture = true;\n",
     "apps/reach-node/src/mail-tools.ts": "export const configured = false;\n",
+    "apps/reach-node/src/staged-file.py": "# staging fixture\n",
+    "apps/reach-node/src/auth-execution.js": "// authentication guard fixture\n",
+    "apps/reach-node/dist/src/auth-execution.js": "// authentication guard fixture\n",
+    "apps/reach-node/dist/src/staged-file.py": "# staging fixture\n",
     "apps/reach-node/src/reach-runner.mjs": "// fixture detached runner\n",
     "apps/reach-node/dist/src/server.js": "export const fixture = true;\n",
     "apps/reach-node/dist/src/mail-tools.js": "export const configured = false;\n",
     "apps/reach-node/dist/src/reach-runner.mjs": "// fixture detached runner\n",
+    "scripts/transfer-folders.py": "# fixture local transfer\n",
+    "scripts/transfer-peer.py": "# fixture peer transfer\n",
+    "docs/FOLDER_TRANSFERS.md": "# Verified folder transfers\n",
     "bin/kora.js": "// fixture CLI\n",
     "src/core.js": "// fixture core\n",
+    "scripts/setup-work.mjs": "// fixture Work entry point\n",
     "scripts/setup-linux.mjs": "// fixture setup\n",
+    "scripts/chatgpt-work.mjs": "// fixture web connection\n",
+    "scripts/tailscale-apt-source.py": "# fixture signed source installer\n",
+    "scripts/tailscale-status.mjs": "// fixture private recovery check\n",
     "scripts/doctor-linux.mjs": "// fixture read-only doctor\n",
     "scripts/access-doctor.mjs": "// fixture access doctor\n",
+    "scripts/workspace-policy.mjs": "// fixture owner policy manager\n",
+    "docs/WORKSPACE_AUTHORIZATION.md": "# Workspace authorization\n",
+    "scripts/auth-state.mjs": "// fixture auth owner CLI\n",
+    "docs/NONINTERACTIVE_AUTH.md": "# Noninteractive authentication\n",
     "scripts/package-linux-preview.mjs": "// fixture packaging source\n",
     "docs/LINUX_SETUP.md": "# Linux setup\n",
     "docs/CHATGPT_FIRST_MCP.md": "# Authenticated MCP\n",
@@ -57,7 +78,14 @@ test("server package needs no mail helper and includes both Linux diagnostics", 
   try {
     const before = await collectPreviewInputs(f.root);
     assert.ok(before.runtimeSource.includes("scripts/doctor-linux.mjs"));
+    assert.ok(before.runtimeSource.includes("apps/reach-node/src/auth-execution.js"));
+    assert.ok(before.built.files.some(file => file.path === "apps/reach-node/dist/src/auth-execution.js"));
+    assert.ok(before.built.files.some(file => file.path === "apps/reach-node/dist/src/staged-file.py"));
     assert.ok(before.runtimeSource.includes("scripts/access-doctor.mjs"));
+    assert.ok(before.runtimeSource.includes("scripts/workspace-policy.mjs"));
+    assert.ok(before.runtimeSource.includes("docs/WORKSPACE_AUTHORIZATION.md"));
+    assert.ok(before.runtimeSource.includes("scripts/auth-state.mjs"));
+    assert.ok(before.runtimeSource.includes("docs/NONINTERACTIVE_AUTH.md"));
     assert.ok(before.source.files.some(file => file.path === "apps/reach-node/scripts/build-server.mjs"));
     assert.equal(before.runtimeSource.some(name => name.startsWith("apps/reach-mail/")), false);
     assert.equal(before.runtimeSource.includes("docs/NAS_MAIL_INTEGRATION.md"), false);
@@ -140,5 +168,54 @@ test("compiled output without a matching source file blocks packaging", async ()
   try {
     await f.put("apps/reach-node/dist/src/unknown.js", "// stale generated output\n");
     await assert.rejects(collectPreviewInputs(f.root), /unknown\.js/);
+  } finally { await f.dispose(); }
+});
+
+test("Linux packaging refuses a stale staged-file helper", async () => {
+  const f = await fixture();
+  try {
+    await f.put("apps/reach-node/dist/src/staged-file.py", "# older helper\n");
+    await assert.rejects(collectPreviewInputs(f.root), /staged-file\.py differs/);
+  } finally { await f.dispose(); }
+});
+
+
+// Value: protects=complete isolated diagnostic runtime in previews; fails_when=one fixed runtime artifact is omitted; why_new=server/runner guards do not cover the worker; seam=none; no_claim=real worker behavior or Linux installation
+for (const name of ["task-access-isolation", "task-access-worker", "task-access-protocol"]) {
+  test("Linux packaging refuses an incomplete task access runtime without " + name, async () => {
+    const f = await fixture();
+    try {
+      await rm(path.join(f.root, "apps/reach-node/dist/src/" + name + ".js"));
+      await assert.rejects(collectPreviewInputs(f.root), new RegExp(name + "\\.js"));
+    } finally { await f.dispose(); }
+  });
+}
+
+test("Linux source and compiled identity bind the task access worker independently", async () => {
+  const f = await fixture();
+  try {
+    const before = await collectPreviewInputs(f.root);
+    for (const name of ["task-access-isolation", "task-access-worker", "task-access-protocol"]) {
+      assert.ok(before.built.files.some(file => file.path === "apps/reach-node/dist/src/" + name + ".js"));
+      assert.ok(before.source.files.some(file => file.path === "apps/reach-node/src/" + name + ".ts"));
+    }
+    await f.put("apps/reach-node/dist/src/task-access-worker.js", "// changed worker\n");
+    const built = await collectPreviewInputs(f.root);
+    assert.notEqual(built.built.sha256, before.built.sha256);
+    assert.equal(built.source.sha256, before.source.sha256);
+    await f.put("apps/reach-node/src/task-access-worker.ts", "// changed worker source\n");
+    const source = await collectPreviewInputs(f.root);
+    assert.notEqual(source.source.sha256, built.source.sha256);
+    assert.equal(source.built.sha256, built.built.sha256);
+  } finally { await f.dispose(); }
+});
+
+test("Linux packaging refuses missing or stale authentication guards", async () => {
+  const f = await fixture();
+  try {
+    await rm(path.join(f.root, "apps/reach-node/dist/src/auth-execution.js"));
+    await assert.rejects(collectPreviewInputs(f.root), /auth-execution\.js/);
+    await f.put("apps/reach-node/dist/src/auth-execution.js", "// stale guard\n");
+    await assert.rejects(collectPreviewInputs(f.root), /auth-execution\.js differs/);
   } finally { await f.dispose(); }
 });

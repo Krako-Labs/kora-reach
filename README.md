@@ -22,9 +22,10 @@
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#verified-example">Real example</a> ·
+  <a href="#verified-folder-transfers">Folder transfers</a> ·
   <a href="#capabilities-and-status">Capabilities</a> ·
   <a href="#web-chat-as-the-last-mile-ui">Web Chat architecture</a> ·
-  <a href="#chatgpt-and-mac-setup">Connect a Mac</a> ·
+  <a href="#connect-chatgpt-work-to-your-device">Connect ChatGPT Work</a> ·
   <a href="#safety-and-limits">Safety</a>
 </p>
 
@@ -32,14 +33,34 @@
 
 **Try the source previews**
 
-- [Connect ChatGPT Work to your Mac or Ubuntu device](https://github.com/Krako-Labs/kora-reach/blob/711b3a93f7098b71ba8e575ad259f4cc941af8b3/README.md#connect-chatgpt-work-to-your-device). The installer guides you to the remote custom MCP connection and shows which device should answer. [Troubleshoot repeated upload prompts](https://github.com/Krako-Labs/kora-reach/blob/711b3a93f7098b71ba8e575ad259f4cc941af8b3/docs/CHATGPT_FIRST_MCP.md#repeated-browser-upload-prompts).
-- [Copy, resume and restore a folder](https://github.com/Krako-Labs/kora-reach/blob/f067a48d3ef2f18c78a8df241acb0646217f0bea/README.md#verified-folder-transfers). Run the preview alongside the released CLI and verify the restored files.
+- [Connect ChatGPT Work to your Mac or Ubuntu device](#connect-chatgpt-work-to-your-device). The installer guides you to the remote custom MCP connection and shows which device should answer. [Troubleshoot repeated upload prompts](docs/CHATGPT_FIRST_MCP.md#repeated-browser-upload-prompts).
+- [Copy, resume and restore a folder](#verified-folder-transfers). Run the preview alongside the released CLI and verify the restored files.
 
 **Why start in Web Chat?** You already have a conversation with an AI assistant. Keep that conversation for reasoning, approvals, and results; send authorized computer actions through KORA Reach instead of starting a separate coding-agent session for every routine step. **Mac control via ChatGPT MCP is still a developer preview.**
 
 <br />
 
 ## Quick start
+
+### Connect ChatGPT Work to your device
+
+To start from Work, ask “Connect this computer to this Work conversation with KORA Reach.” To start on the device, run the commands below. The [integrated source preview](https://github.com/Krako-Labs/kora-reach/tree/fix/persistent-workspace-authorization-002) supports macOS and Ubuntu and requires Git and Node.js 22.12+ with npm.
+
+```bash
+git clone --single-branch --branch fix/persistent-workspace-authorization-002 https://github.com/Krako-Labs/kora-reach.git kora-reach-work
+cd kora-reach-work
+npm run setup:work
+```
+
+Setup reuses a saved endpoint or asks before publishing a new Tailscale Funnel. On Ubuntu it can install Tailscale. On a Mac, install Tailscale and sign in first if you choose Funnel. To use your own dedicated HTTPS endpoint, run `npm run setup:work -- --chatgpt-url https://your-host.example/mcp`. If Funnel publication pauses for sign-in or approval, finish that step and resume with `npm run setup:work -- --public-funnel`.
+
+1. Open the link printed by setup and add or reuse the **remote custom MCP** connection in ChatGPT with **OAuth**.
+2. Enter the device approval key in the approval form. The installer prints its local file path. In an interactive terminal on the device, `npm run setup:work -- --copy-approval-key` can copy it to the clipboard. Keep the key out of chat.
+3. In Work, select the connection and ask it to run `reach_preflight`. Setup is complete when the returned `node.id` matches the ID printed on your device.
+
+[Connection options and troubleshooting](docs/LINUX_SETUP.md#connect-web-chat) · [Repeated browser upload prompts](docs/CHATGPT_FIRST_MCP.md#repeated-browser-upload-prompts) · [Approve a project once](docs/WORKSPACE_AUTHORIZATION.md)
+
+### Run the released CLI locally
 
 **1. Install the released CLI** — requires Node.js 22.12+ and Git.
 
@@ -132,6 +153,9 @@ Supported test detection: npm, pnpm, bun, pytest, Cargo, and Go.
 **Experimental developer preview (separate setup)**
 
 - **ChatGPT → Mac:** authenticated file, command, browser, and macOS controls, subject to each Mac's permissions.
+- **Noninteractive Git authentication (source preview):** [inspect the approved repository route](docs/NONINTERACTIVE_AUTH.md) before authentication, suppress inherited credential helpers in autonomous child processes, and keep repeated failures from prompting again. Device deployment and full field acceptance are tracked separately.
+- **Private browser handoff (opt-in source preview):** [sign in directly to an approved managed Chrome tab](docs/BROWSER_OWNER_HANDOFF.md), then return the same task to the assistant. Owner authentication and device acceptance are separate from the normal MCP connection.
+- **Persistent project approval:** an owner can [approve an exact project once](docs/WORKSPACE_AUTHORIZATION.md), inspect the blocking layer, and revoke access without recreating the MCP connection.
 - **Limited Persistent Goals:** observe an *already authorized* background job, restore its status after reconnect, and verify file evidence.
 - **Linux server prerelease ([v0.3.0-linux.1](https://github.com/Krako-Labs/kora-reach/releases/tag/v0.3.0-linux.1)):** authenticated files, commands, local tasks and persistent jobs without a desktop or Docker. The first real [ChatGPT Web-to-Linux canary passed](docs/LINUX_WEB_MCP_CANARY.md); see [Linux install and diagnostics](docs/LINUX_SETUP.md).
 
@@ -163,7 +187,7 @@ Supported test detection: npm, pnpm, bun, pytest, Cargo, and Go.
 
 The **v0.2.0 Mac-control developer preview** keeps ChatGPT Web as the user-facing conversation and sends approved actions to a user-owned Mac through an authenticated MCP service. It includes browser and native Mac tools, a local Console, and limited, persisted Goal status. It does not create a second KORA chat application.
 
-**For a fresh Mac installation**, start with the setup check:
+**For the tagged v0.2.0 Mac preview**, run the setup check on a fresh installation.
 
 ```bash
 git clone --branch v0.2.0 https://github.com/Krako-Labs/kora-reach.git
@@ -179,11 +203,33 @@ The default service is local-only. ChatGPT in the cloud needs an approved, authe
 
 <br />
 
+## Verified folder transfers
+
+Folder transfer is a [source preview in PR #7](https://github.com/Krako-Labs/kora-reach/pull/7). On macOS or Linux, use Git, Node.js 22.12+, Python 3.9+ and rsync 3. Run the preview directly from its checkout:
+
+```bash
+git clone --single-branch --branch feat/resumable-folder-transfer https://github.com/Krako-Labs/kora-reach.git kora-reach-transfer
+cd kora-reach-transfer
+node ./bin/kora.js transfer --help
+```
+
+Replace `../source` with your folder. Choose two new private directories outside it, one for the backup job and one for the restore.
+
+```bash
+node ./bin/kora.js transfer copy ../source ../backup-job
+node ./bin/kora.js transfer restore ../backup-job ../restore-job
+```
+
+Repeat the same copy command after an interruption. Reach reuses the job and verifies its contents. The restored files are under `../restore-job/data`. [SSH setup, supported metadata and verification](docs/FOLDER_TRANSFERS.md)
+
+<br />
+
 ## Safety and limits
 
 - **Commands can change things.** Local tests can execute project scripts. Optional Codex can edit source files inside its selected workspace. Commit your work or use a disposable copy first.
 - **Workspaces matter.** `--cwd` selects the CLI task directory. The MCP node has a separate workspace/execution policy. A denied path is not permission to bypass a restriction.
 - **File organization moves files.** Test on a temporary copy. Duplicates are reported, **not deleted**.
+- **Authentication defaults are scoped.** Autonomous children suppress inherited Git helpers and askpass. An explicitly invoked GUI or helper can override ambient defaults; this is not an OS sandbox. [Authentication behavior and limits](docs/NONINTERACTIVE_AUTH.md).
 - **No uncertain replays.** Browser clicks and submissions with unclear outcomes must be checked before retrying.
 - **MCP shell permissions are different.** Enabling shell execution can grant commands the Reach service account's normal host permissions; a file root restriction is not an OS sandbox.
 - **Local traces may contain private details.** Reach saves task metadata and execution results under `~/.local/share/kora-reach/runs/`. Review traces before sharing.
@@ -202,6 +248,9 @@ The default service is local-only. ChatGPT in the cloud needs an approved, authe
 <summary><strong>Technical documentation and project relationships</strong></summary>
 
 - [ChatGPT MCP architecture and setup](docs/CHATGPT_FIRST_MCP.md)
+- [Workspace authorization, recovery and safe upgrades](docs/WORKSPACE_AUTHORIZATION.md)
+- [Resume a partially blocked goal on the same device (source preview)](docs/GOAL_RECOVERY.md)
+- [Partial browser tab results and safe recovery (source preview)](docs/BROWSER_TAB_RECOVERY.md)
 - [Mac installation and permissions](docs/PHASE_A_INSTALL.md)
 - [Linux installation, diagnostics and package verification](docs/LINUX_SETUP.md)
 - [Verified control QC and remaining gaps](docs/VERIFIED_CONTROL_QC.md)

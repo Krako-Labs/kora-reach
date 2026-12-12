@@ -28,6 +28,15 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: apps/reach-node/package-lock.json
+      - name: Provide rsync 3 for POSIX transfer checks
+        run: |
+          if ! rsync --version | head -1 | grep -Eq 'version 3\.'; then
+            brew install rsync
+            echo "$(brew --prefix rsync)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix rsync)/bin:$PATH"
+          fi
+          rsync --version | head -1 | grep -E 'version 3\.'
+          test "$(id -u)" -ne 0
       - name: Install Reach Node dependencies
         working-directory: apps/reach-node
         run: npm ci --ignore-scripts
@@ -36,6 +45,14 @@ jobs:
       - name: MCP typecheck, Swift compilation, integration tests (isolated workers)
         working-directory: apps/reach-node
         run: npm run check:ci
+      - name: Preserve owned Chrome popup diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owned-chrome-popup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kora-reach-browser-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 3
       - name: Validate root CLI packaging
         run: npm pack --dry-run --json > /dev/null
       - name: Enforce no fixture GUI on shared CI workers

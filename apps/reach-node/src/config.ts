@@ -37,6 +37,8 @@ export interface AppConfig {
   reachStateDirectory: string;
   reachNodeName: string;
   reachPolicyFile?: string;
+  /** Opt-in source preview. Requires owner authentication and a desktop browser. */
+  browserTakeoverEnabled?: boolean;
 }
 
 function parseBoolean(value: string | undefined, fallback: boolean): boolean {
@@ -261,5 +263,6 @@ export function loadConfig(
     ),
     reachNodeName,
     reachPolicyFile: env.KRAKO_REACH_POLICY_FILE?.trim(),
+    browserTakeoverEnabled: parseBoolean(env.KRAKO_REACH_BROWSER_TAKEOVER_ENABLED, false),
   };
 }

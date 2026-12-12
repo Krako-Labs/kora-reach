@@ -6,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { inspectWorkRoute, workEndpoint, workHandoff } from "./chatgpt-work.mjs";
+import { checkTailscale } from "./tailscale-status.mjs";
+
 const REQUIRED_TOOLS = [
   "reach_preflight", "read_file", "write_file", "exec_command",
   "reach_job_start", "reach_job_list", "reach_job_status", "reach_job_stop",
@@ -29,7 +32,7 @@ export function parseLinuxDoctorArgs(args, homeDirectory = os.homedir()) {
   return { stateDirectory: path.resolve(stateDirectory), help: false };
 }
 
-async function privateText(filename, maximum) {
+export async function privateText(filename, maximum) {
   const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await file.stat();
@@ -40,6 +43,18 @@ async function privateText(filename, maximum) {
     }
     return await file.readFile("utf8");
   } finally { await file.close(); }
+}
+
+export async function savedSettings(stateDirectory) {
+  try {
+    const filename = path.join(stateDirectory, "settings.json");
+    const directory = await lstat(stateDirectory);
+    if (!directory.isDirectory() || directory.mode & 0o077 ||
+        (typeof process.getuid === "function" && directory.uid !== process.getuid())) {
+      throw Error("The local installation settings must be private and owned by the current user.");
+    }
+    return JSON.parse(await privateText(filename, 65536));
+  } catch (error) { if (error.code === "ENOENT") return null; throw error; }
 }
 
 async function requestJson(url, init, timeoutMs) {
@@ -92,7 +107,15 @@ function safeBuildIdentity(value) {
   return result;
 }
 
-export async function doctorLinux(args = [], context = {}) {
+export function doctorLinux(args = [], context = {}) {
+  return inspectInstalledNode(args, context, "server", "linux");
+}
+
+export function doctorMacWork(stateDirectory, context = {}) {
+  return inspectInstalledNode(["--state-dir", stateDirectory], context, "from_settings", "darwin");
+}
+
+async function inspectInstalledNode(args, context, profile, platform) {
   const options = parseLinuxDoctorArgs(args, context.homeDirectory);
   if (options.help) return { usage: USAGE };
   // Test timeout override is not exposed as a CLI option.
@@ -118,19 +141,25 @@ export async function doctorLinux(args = [], context = {}) {
   };
   let settings, policy, token;
   try {
-    const state = await lstat(options.stateDirectory);
-    if (!state.isDirectory() || state.isSymbolicLink() || state.mode & 0o077 ||
-        (typeof process.getuid === "function" && state.uid !== process.getuid())) throw Error("Unsafe state");
-    settings = JSON.parse(await privateText(path.join(options.stateDirectory, "settings.json"), 65536));
+    settings = await savedSettings(options.stateDirectory);
+    if (!settings) throw Error("Missing local settings");
     policy = JSON.parse(await privateText(path.join(options.stateDirectory, "policy.json"), 65536));
     token = (await privateText(path.join(options.stateDirectory, "mcp-token"), 4096)).trim();
-    if (settings.version !== 1 || settings.capabilityProfile !== "server" ||
+    if (profile === "from_settings" && ["desktop", "server"].includes(settings.capabilityProfile)) profile = settings.capabilityProfile;
+    if (settings.version !== 1 || settings.capabilityProfile !== profile ||
         typeof settings.state !== "string" || path.resolve(settings.state) !== options.stateDirectory ||
         !Number.isInteger(settings.port) || settings.port < 1025 || settings.port > 65535 ||
         typeof settings.workspace !== "string" || !path.isAbsolute(settings.workspace) ||
         /[\0\r\n]/.test(settings.workspace) ||
         policy.version !== 2 || !["restricted", "full"].includes(policy.mode) ||
         !token || /[\0\r\n]/.test(token)) throw Error("Invalid local configuration");
+    if (settings.chatgptUrl !== undefined) {
+      const endpoint = workEndpoint(settings.chatgptUrl);
+      report.chatgptWork = {
+        ...workHandoff(endpoint), expectedNodeId: null, route: { status: "not_checked" },
+        tailscale: (context.checkTailscale ?? checkTailscale)(), tailscaleRequired: settings.requireTailscale === true,
+      };
+    }
     report.configuration = "pass";
     report.endpoint = "http://127.0.0.1:" + settings.port + "/mcp";
   } catch {
@@ -158,6 +187,7 @@ export async function doctorLinux(args = [], context = {}) {
       return failed("The configured loopback endpoint did not return KORA Reach health.");
     }
     report.health = "pass";
+    report.oauthListenerVerified = health.data.oauthEnabled === true && health.data.consoleEnabled === false;
 
     const anonymous = await call("tools/list", {}, false);
     report.unauthenticatedRequestRejected = [401, 403].includes(anonymous.status) ? "pass" : "fail";
@@ -173,8 +203,13 @@ export async function doctorLinux(args = [], context = {}) {
     }
     report.authenticatedTools = "pass";
     const names = new Set(tools.map(tool => tool?.name).filter(name => typeof name === "string"));
-    report.requiredTools.available = REQUIRED_TOOLS.filter(name => names.has(name));
-    report.requiredTools.missing = REQUIRED_TOOLS.filter(name => !names.has(name));
+    const expectedExecution = policy.mode === "full" || policy.allowExecution === true;
+    report.hostExecutionToolsExposed = ["exec_command", "run_script", "write_stdin", "kora_local_task", "reach_job_start"].some(name => names.has(name));
+    const requiresJobs = profile === "server" || health.data.consoleEnabled === true;
+    const required = REQUIRED_TOOLS.filter(name => (requiresJobs || !name.startsWith("reach_job_")) &&
+      (expectedExecution || !["exec_command", "reach_job_start"].includes(name)));
+    report.requiredTools.available = required.filter(name => names.has(name));
+    report.requiredTools.missing = required.filter(name => !names.has(name));
     report.desktopToolsExposed = [...names].some(name => /^(browser_|computer_|control_|live_screen|background_)/.test(name));
     if (!names.has("reach_preflight")) return failed("The running node does not expose reach_preflight.");
 
@@ -193,14 +228,13 @@ export async function doctorLinux(args = [], context = {}) {
       ? data.authentication.mode : "unknown";
     const identity = safeBuildIdentity(data.runtime?.buildIdentity);
     report.runtime = {
-      capabilityProfile: data.runtime?.capabilityProfile === "server" ? "server" : "unexpected",
-      platform: data.runtime?.platform === "linux" ? "linux" : "unexpected",
+      capabilityProfile: data.runtime?.capabilityProfile === profile ? profile : "unexpected",
+      platform: data.runtime?.platform === platform ? platform : "unexpected",
       nodePackageVersion: /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.-]+)?$/.test(data.runtime?.nodePackageVersion ?? "")
         ? data.runtime.nodePackageVersion : "unavailable",
       buildIdentity: identity,
       runtimeParity: "not_verified",
     };
-    const expectedExecution = policy.mode === "full" || policy.allowExecution === true;
     report.effectiveAccess = {
       mode: ["restricted", "full"].includes(data.effectiveAccess?.mode) ? data.effectiveAccess.mode : "unknown",
       shellExecution: ["allowed_by_reach_policy", "disabled_by_reach_policy"].includes(data.effectiveAccess?.shellExecution)
@@ -216,11 +250,25 @@ export async function doctorLinux(args = [], context = {}) {
     if (identity.status === "packaged_candidate" || identity.status === "packaged_preview") {
       report.warnings.push("Packaged identity is unsigned provenance, not proof of deployment parity or passed tests.");
     }
-    if (report.runtime.capabilityProfile !== "server" || report.runtime.platform !== "linux" ||
+    if (report.runtime.capabilityProfile !== profile || report.runtime.platform !== platform ||
         identity.status === "invalid" || report.authenticationMode === "unknown" ||
         data.authentication?.requestAdmitted !== true || !report.effectiveAccess.modeAndExecutionMatch ||
-        report.requiredTools.missing.length || report.desktopToolsExposed) {
-      return failed("The running node does not match the expected Linux server profile, access policy or required tools.");
+        report.requiredTools.missing.length || (profile === "server" && report.desktopToolsExposed)) {
+      return failed("The running node does not match the expected device profile, access policy or required tools.");
+    }
+    if (report.chatgptWork) {
+      const web = report.chatgptWork;
+      if (data.node?.stableIdentityVerified && /^node_[0-9a-f-]{36}$/.test(data.node.id)) web.expectedNodeId = data.node.id;
+      if (!web.expectedNodeId || !["oauth", "oauth_or_static_bearer"].includes(report.authenticationMode)) {
+        return failed("Check this installation's local node identity and OAuth configuration.");
+      }
+      web.route = await inspectWorkRoute(web.serverUrl, context.requestPublicJson ?? requestJson, timeoutMs);
+      if (web.route.status === "pending") {
+        return failed("Check that the approved HTTPS tunnel forwards this hostname to the local Reach port, then run the doctor again.");
+      }
+      if (web.tailscaleRequired && web.tailscale !== "running") {
+        report.warnings.push("The HTTPS route is ready. The Tailscale private recovery connection is pending.");
+      }
     }
     report.status = "pass";
     return report;

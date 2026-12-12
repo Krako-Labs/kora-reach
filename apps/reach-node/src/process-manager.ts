@@ -3,6 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAscii } from "node:buffer";
 
 import { errorMessage } from "./errors.js";
+import { buildNonInteractiveEnvironment } from "./auth-execution.js";
 
 const OUTPUT_CHUNK_BYTES = 16 * 1024;
 
@@ -190,7 +191,7 @@ export class ProcessManager {
 
     const child = spawn(request.executable, request.args, {
       cwd: request.cwd,
-      env: { ...process.env, ...request.env },
+      env: buildNonInteractiveEnvironment(process.env, request.env),
       stdio: "pipe",
       detached: process.platform !== "win32",
       windowsHide: true,
@@ -330,6 +331,10 @@ export class ProcessManager {
       totalOutputBytes: managed.totalOutputBytes,
       droppedOutputBytes: managed.droppedOutputBytes,
     };
+  }
+
+  workingDirectory(sessionId: string): string {
+    return this.#require(sessionId).cwd;
   }
 
   async write(

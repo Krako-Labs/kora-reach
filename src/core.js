@@ -5,7 +5,9 @@ import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
+import { buildNonInteractiveEnvironment } from "../apps/reach-node/src/auth-execution.js";
 
 const FILE_PATTERNS = [/\bduplicate(?:s| files?)?\b/i, /\borganize\b.*\bfolder\b/i, /\borganise\b.*\bfolder\b/i, /\bdedupe\b/i];
 const CODING_PATTERNS = [/\bfailing tests?\b/i, /\btests? pass\b/i, /\bfix\b.*\btests?\b/i, /\bkeep working\b.*\btests?\b/i];
@@ -81,7 +83,7 @@ export function runProcess(command, args, options) {
   return new Promise(function (resolve, reject) {
     var child = spawn(command, args, {
       cwd: options.cwd,
-      env: options.env || process.env,
+      env: buildNonInteractiveEnvironment(options.env || process.env),
       stdio: ["ignore", "pipe", "pipe"]
     });
     var stdout = "";
@@ -333,6 +335,8 @@ const HELP = [
   "  kora reach \"Organize this folder and identify duplicate files\"",
   "  kora reach \"Keep working until the tests pass\"",
   "  kora doctor",
+  "  kora transfer copy <folder> <new-job-directory>",
+  "  kora transfer --help",
   "",
   "Options:",
   "  --cwd <path>          Working directory (default: current directory)",
@@ -411,7 +415,53 @@ async function runDoctor() {
   if (checks.some(function (check) { return !check.ok && !check.name.includes("optional"); })) process.exitCode = 1;
 }
 
+async function runTransfer(args) {
+  const [verb, ...rest] = args;
+  const folder = ["copy", "verify", "restore"].includes(verb);
+  const peer = ["prepare", "send"].includes(verb);
+  if (!verb || verb === "--help" || verb === "-h") {
+    console.log([
+      "kora transfer copy <source> <job>        Copy or resume the same folder job.",
+      "kora transfer verify <job>               Read and hash the saved contents.",
+      "kora transfer restore <job> <target>     Restore to a new job and verify it.",
+      "kora transfer send <job> --to <alias> --receiver <directory>",
+      "kora transfer prepare <directory> --host <alias> --sha256 <digest>",
+      "kora transfer send <job> <profile>       Send to the prepared SSH receiver.",
+      "Run kora transfer <command> --help for the supported options.",
+    ].join("\n"));
+    return;
+  }
+  if (!folder && !peer) throw new Error("Unknown transfer command. Use kora transfer --help.");
+  if (process.platform === "win32") throw new Error("Folder transfer requires a POSIX system, Python 3 and rsync 3.");
+  const helper = fileURLToPath(new URL(peer ? "../scripts/transfer-peer.py" : "../scripts/transfer-folders.py", import.meta.url));
+  const status = await new Promise((resolve, reject) => {
+    // A supervisor may stop only the CLI PID. Keep the transfer and its rsync/SSH
+    // children in one owned process group so a normal stop reaches all of them.
+    const child = spawn("python3", ["-I", helper, verb, ...rest], { stdio: "inherit", detached: true });
+    const forward = new Map();
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      const handler = () => {
+        if (!child.pid) return;
+        try { process.kill(-child.pid, signal); }
+        catch (error) { if (error.code !== "ESRCH") reject(error); }
+      };
+      forward.set(signal, handler);
+      process.on(signal, handler);
+    }
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      for (const [name, handler] of forward) process.off(name, handler);
+      resolve(code ?? (128 + (os.constants.signals[signal] ?? 0)));
+    });
+  }).catch(error => {
+    if (error.code === "ENOENT") throw new Error("Install Python 3 to use folder transfers.");
+    throw error;
+  });
+  if (status !== 0) process.exitCode = status;
+}
+
 export async function runCli(args) {
+  if (args[0] === "transfer") return runTransfer(args.slice(1));
   if (!args.length || args.includes("-h") || args.includes("--help")) { console.log(HELP); return; }
   var command = args[0];
   var rest = args.slice(1);

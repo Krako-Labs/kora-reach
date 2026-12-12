@@ -7,6 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { beforeEach, afterEach, it, expect, vi } from "vitest";
 import { createServices } from "../src/mcp-server.js";
+import { ControlError } from "../src/control-errors.js";
 import { loadConfig } from "../src/config.js";
 import { startHttpServer, type RunningHttpServer } from "../src/http-server.js";
 
@@ -110,6 +111,28 @@ it("never replays an uncertain click after server restart; accepts subsequent in
     status: "verified",
   });
 });
+it.each(["snapshot", "dispatch guard"])("retains a %s file-picker handoff after restart with zero native replays", async (stage) => {
+  if (stage === "snapshot") {
+    vi.mocked(services.browser!.snapshot).mockResolvedValue({ generation: 1, tabId: tab.id, origin: tab.origin,
+      truncated: true, elements: [{ ref: "e1", tag: "input", role: "file", name: "Export", filePicker: true }] });
+  } else {
+    vi.mocked(services.browser!.act).mockRejectedValueOnce(new ControlError("EXTERNAL_UPLOAD_HANDOFF", "Fixture file control."));
+  }
+  const handoff = { status: "external_upload_handoff", dispatched: false, uploadVerified: false, evidence: false };
+  await call("control_begin", payload());
+  expect((await call("control_run", { jobId: id })).structuredContent).toMatchObject(handoff);
+  expect(services.browser!.act).toHaveBeenCalledTimes(stage === "snapshot" ? 0 : 1);
+  await expect(readFile(path.join(root, "state", "control-jobs", id, "effect"))).rejects.toMatchObject({ code: "ENOENT" });
+  await client.close();
+  await server.close();
+  await boot();
+  await writeFile(path.join(root, "output"), "verified");
+  expect((await call("control_run", { jobId: id })).structuredContent).toMatchObject(handoff);
+  expect((await call("control_status", { jobId: id })).structuredContent).toMatchObject(handoff);
+  expect(services.browser!.act).not.toHaveBeenCalled();
+  expect(services.browser!.snapshot).not.toHaveBeenCalled();
+});
+
 it("rejects reused IDs with different target and duplicate matching tabs", async () => {
   await call("control_begin", payload());
   const changed = payload();

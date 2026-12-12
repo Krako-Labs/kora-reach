@@ -13,11 +13,27 @@ export function formatBytes(bytes) {
   return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
 }
 
+// Command completion does not imply that automatic artifact discovery completed.
+export function artifactDiscoveryNotice({ count, running, discovery, contentAccess, hasJob }) {
+  if (!hasJob) return "Select a job to inspect output files.";
+  if (contentAccess === "withheld") return "Output files are not accessible under the current permissions.";
+  if (discovery === "pending") return "Discovering output files…";
+  if (discovery === "unavailable") return count
+    ? "Discovery unavailable. Showing previously discovered files."
+    : "Output file discovery is unavailable.";
+  if (discovery === "available") return count ? "" :
+    running ? "Watching for output files…" : "No previewable output files were discovered.";
+  // Older nodes did not report discovery state; absence is not proof of an empty scan.
+  if (running) return count ? "" : "Watching for output files…";
+  return "Output file discovery status is not reported by this node.";
+}
+
 export function mountArtifactList(container, onSelect) {
   const document = container.ownerDocument;
   const cards = new Map();
   const empty = document.createElement("p");
   empty.className = "muted";
+  empty.setAttribute("role", "status");
   container.tabIndex = -1;
   container.setAttribute("role", "group");
   container.setAttribute("aria-label", "Artifacts");
@@ -49,7 +65,7 @@ export function mountArtifactList(container, onSelect) {
   }
 
   return {
-    render(artifacts, selectedId, running, nextScopeKey) {
+    render(artifacts, selectedId, running, nextScopeKey, discovery, contentAccess) {
       const active = document.activeElement;
       const ownedFocus = container.contains(active);
       const changedScope = scopeKey !== nextScopeKey;
@@ -67,7 +83,6 @@ export function mountArtifactList(container, onSelect) {
       for (const [id, card] of cards) {
         if (!ids.has(id)) { card.remove(); cards.delete(id); }
       }
-      if (artifacts.length) empty.remove();
 
       artifacts.forEach((artifact, index) => {
         let card = cards.get(artifact.id);
@@ -100,9 +115,14 @@ export function mountArtifactList(container, onSelect) {
       for (const [id, card] of ordered) cards.set(id, card);
       select(selectedId);
 
-      if (!artifacts.length) {
-        empty.textContent = running ? "Watching for output files…" : "No previewable output files were discovered.";
-        if (!empty.isConnected) container.append(empty);
+      const notice = artifactDiscoveryNotice({
+        count: artifacts.length, running, discovery, contentAccess, hasJob: nextScopeKey !== null,
+      });
+      if (notice) {
+        if (empty.textContent !== notice) empty.textContent = notice;
+        if (!empty.isConnected || container.lastElementChild !== empty) container.append(empty);
+      } else {
+        empty.remove();
       }
       if (ownedFocus && (changedScope || document.activeElement !== active || !active.isConnected)) {
         const fallback = changedScope ? container : cards.get(focusedId) ??
