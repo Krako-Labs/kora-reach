@@ -7,7 +7,7 @@ import { format } from "node:util";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { PlaywrightBrowserAdapter } from "../src/adapters/playwright-browser.js";
 import { loadConfig } from "../src/config.js";
 import { startHttpServer, type RunningHttpServer } from "../src/http-server.js";
@@ -60,12 +60,18 @@ async function imageClick(ui: Page, x: number, y: number, viewport: { width: num
 }
 
 suite.sequential("real Chrome browser owner acceptance", () => {
-  it.each([{ label: "desktop", width: 1100, height: 1000, restart: false }, { label: "mobile viewport after node restart", width: 390, height: 844, restart: true }])(
-    "$label: signs in privately and resumes the exact task without replay", async viewport => {
-      const root = await mkdtemp(path.join(os.tmpdir(), "reach-owner-chrome-"));
+  // A failed or timed-out teardown must not admit another browser fixture.
+  let previousFixtureRetired = true;
+  it.for([{ label: "desktop", width: 1100, height: 1000, restart: false }, { label: "mobile viewport after node restart", width: 390, height: 844, restart: true }])(
+    "$label: signs in privately and resumes the exact task without replay", { timeout: 60000 }, async (viewport, { signal }) => {
+      expect(previousFixtureRetired, "Previous owner Chrome fixture retirement is unverified").toBe(true);
+      previousFixtureRetired = false;
+      let ownedRoot: string | undefined;
       let fixture: Server | undefined, node: RunningHttpServer | undefined;
       let chrome: PlaywrightBrowserAdapter | undefined, ownerBrowser: Browser | undefined, client: Client | undefined;
-      let stage = "setup", failed = false;
+      let stage = "setup", failed = false, bodySettled = false;
+      let settleBody!: () => void;
+      const bodyFinished = new Promise<void>(resolve => { settleBody = resolve; });
       const ownerResponses: string[] = [];
       const logs: string[] = [];
       const loggers = (["info", "log", "warn", "error"] as const).map(method =>
@@ -80,8 +86,63 @@ suite.sequential("real Chrome browser owner acceptance", () => {
           control: state?.state, active: state?.activeRequests, uncertain: state?.uncertainRequests,
           ownerInFlight: state?.ownerInFlight, loginPosts, savePosts, ownerResponses }) + "\n");
       };
+      const functionalProgress = (next: string) => {
+        signal.throwIfAborted();
+        progress(next);
+      };
+      // Keep the existing 60s functional deadline. Teardown has a separate,
+      // bounded deadline. Do not admit a new fixture after an unsettled body
+      // or unverified teardown, including a hook that exceeded its deadline.
+      onTestFinished(async () => {
+        const cleanupStartedAt = performance.now();
+        const settledAtCleanupStart = bodySettled;
+        const cleanupFailures: string[] = [];
+        try {
+          // A test timeout rejects Vitest's wrapper, not the underlying async
+          // body. Wait briefly for pending acquisitions to settle before
+          // enumerating handles; never close resources concurrently with setup.
+          if (!settledAtCleanupStart) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([bodyFinished, new Promise<void>(resolve => { timer = setTimeout(resolve, 10_000); })]);
+            } finally { if (timer) clearTimeout(timer); }
+          }
+          if (!bodySettled) throw Error("Functional body unsettled; fixture preserved");
+          for (const [name, operation] of [
+            ["owner browser", () => ownerBrowser?.close()], ["MCP client", () => client?.close()],
+            ["Reach node", () => node?.close()], ["managed Chrome", async () => {
+              if (!chrome) return;
+              const status = await chrome.stop(true);
+              expect(status, "Managed Chrome retirement is unverified").toMatchObject({
+                running: false, managed: false, connected: false,
+              });
+            }],
+            ["fixture server", () => fixture ? close(fixture) : undefined],
+          ] as const) {
+            progress("cleanup " + name);
+            try { await operation(); } catch { cleanupFailures.push(name); }
+          }
+          // Preserve the owned directory when resource shutdown is unverified.
+          if (!cleanupFailures.length && ownedRoot) {
+            progress("cleanup fixture directory");
+            try { await rm(ownedRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 }); }
+            catch { cleanupFailures.push("fixture directory"); }
+          }
+        } finally { for (const logger of loggers) logger.mockRestore(); }
+        if (performance.now() - cleanupStartedAt >= 60_000) cleanupFailures.push("cleanup deadline exceeded");
+        if (!cleanupFailures.length && settledAtCleanupStart) {
+          previousFixtureRetired = true;
+          progress("cleanup completed");
+        }
+        if (cleanupFailures.length) {
+          process.stderr.write(JSON.stringify({ fixture: "owner-chrome", viewport: viewport.label, cleanupFailures }) + "\n");
+          if (!failed) throw Error("Owner Chrome fixture cleanup failed: " + cleanupFailures.join(", "));
+        }
+      }, 60_000);
       try {
-        progress("fixture setup");
+        functionalProgress("fixture setup");
+        const root = ownedRoot = await mkdtemp(path.join(os.tmpdir(), "reach-owner-chrome-"));
+        signal.throwIfAborted();
         fixture = http.createServer((request, response) => {
           response.setHeader("Cache-Control", "no-store");
           const authenticated = (request.headers.cookie ?? "").includes("fixture-owner=yes");
@@ -132,25 +193,25 @@ suite.sequential("real Chrome browser owner acceptance", () => {
           inputViewport = { width: result.width, height: result.height };
           return result;
         };
-        progress("managed Chrome start");
+        functionalProgress("managed Chrome start");
         await chrome.start();
-        progress("managed Chrome navigation");
+        functionalProgress("managed Chrome navigation");
         const tabId = (await chrome.listTabs())[0]!.id;
         await chrome.navigate(tabId, site + "/account");
         const services = createServices(config); services.browser = chrome; services.existingChrome = undefined;
-        progress("Reach node start");
+        functionalProgress("Reach node start");
         node = await startHttpServer(config, services);
         client = new Client({ name: "owner-chrome-fixture", version: "1" });
-        progress("MCP connect");
+        functionalProgress("MCP connect");
         await client.connect(new StreamableHTTPClientTransport(new URL(config.endpoint, nodeBase), { requestInit: { headers: { Authorization: "Bearer " + agentToken } } }));
         const jobId = randomUUID();
-        progress("prepare control task");
+        functionalProgress("prepare control task");
         const begin = await client.callTool({ name: "control_begin", arguments: { jobId, plan: {
           target: { session: "managed", bundle: "com.google.Chrome", title: "Fixture account", origin: site, accountControl: "Fixture approved owner" },
           button: "Save once", verify: { kind: "control", name: "Fixture saved" },
         } } });
         expect(begin.isError, JSON.stringify(begin.content)).not.toBe(true);
-        progress("prepare owner link");
+        functionalProgress("prepare owner link");
         const linked = await client.callTool({ name: "browser_owner_link", arguments: { jobId, tabId, session: "managed" } });
         expect(linked.isError, JSON.stringify(linked.content)).not.toBe(true);
         const link = linked.structuredContent as { ownerUrl: string; controlGranted: boolean };
@@ -158,7 +219,7 @@ suite.sequential("real Chrome browser owner acceptance", () => {
         expect(link.ownerUrl).not.toContain(ownerKey);
         expect(node.takeover!.status().state).toBe("agent_control");
 
-        progress("owner Chrome launch");
+        functionalProgress("owner Chrome launch");
         ownerBrowser = await chromium.launch({ channel: "chrome", headless: true });
         const ui = await ownerBrowser.newPage({ viewport: { width: viewport.width, height: viewport.height } });
         // Bound fixture waits before Vitest's outer deadline; this does not
@@ -173,14 +234,14 @@ suite.sequential("real Chrome browser owner acceptance", () => {
             if (ownerResponses.length > 12) ownerResponses.shift();
           }
         });
-        progress("owner UI navigation");
+        functionalProgress("owner UI navigation");
         await ui.goto(link.ownerUrl);
-        progress("owner authentication");
+        functionalProgress("owner authentication");
         await ui.locator("#key").fill(ownerKey);
         await ownerAction(ui, "session", () => ui.getByRole("button", { name: "Connect as owner" }).click());
         await ui.waitForFunction(() => !(document.querySelector("#target") as HTMLElement).hidden && !(document.querySelector("#begin") as HTMLButtonElement).disabled);
         expect(await ui.locator("#key").inputValue()).toBe("");
-        progress("begin owner control");
+        functionalProgress("begin owner control");
         await ownerAction(ui, "begin", () => ui.locator("#begin").click());
         await ui.waitForFunction(() => !(document.querySelector("#viewer") as HTMLElement).hidden && !(document.querySelector("#refresh") as HTMLButtonElement).disabled);
         expect(node.takeover!.status().state).toBe("owner_control");
@@ -190,41 +251,41 @@ suite.sequential("real Chrome browser owner acceptance", () => {
           await mkdir(process.env.KORA_OWNER_QC_DIR, { recursive: true, mode: 0o700 });
           await ui.screenshot({ path: path.join(process.env.KORA_OWNER_QC_DIR, viewport.restart ? "owner-browser-mobile.png" : "owner-browser-desktop.png"), fullPage: true });
         }
-        progress("verify agent hold");
+        functionalProgress("verify agent hold");
         for (const name of ["browser_snapshot", "computer_live_frame", "exec_command"]) {
           const blocked = await fetch(new URL(config.endpoint, nodeBase), { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + agentToken },
             body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: {} } }) });
           expect(blocked.status).toBe(423);
         }
-        progress("focus fixture password field");
+        functionalProgress("focus fixture password field");
         await imageClick(ui, 100, 120, inputViewport, diagnostics);
-        progress("enter fixture password");
+        functionalProgress("enter fixture password");
         await ui.locator("#text").fill(fixturePassword);
         const textReply = ui.waitForResponse(response => response.url().endsWith("/owner/browser/input"));
         await ui.locator("#send").click(); expect((await textReply).status()).toBe(200);
         await ui.waitForFunction(() => !(document.querySelector("#refresh") as HTMLButtonElement).disabled);
         expect(await ui.locator("#text").inputValue()).toBe("");
-        progress("submit fixture sign-in");
+        functionalProgress("submit fixture sign-in");
         await imageClick(ui, 100, 190, inputViewport, diagnostics);
         expect(loginPosts).toBe(1); expect(savePosts).toBe(0);
         if (viewport.restart) {
-          progress("restart client close");
+          functionalProgress("restart client close");
           const originalScope = node.takeover!.currentScope(), originalPid = chrome.managedPid();
           await client.close(); client = undefined;
-          progress("restart node close");
+          functionalProgress("restart node close");
           await node.close(); node = undefined;
           chrome = new PlaywrightBrowserAdapter(path.join(root, "managed-chrome"));
           const recovered = createServices(config); recovered.browser = chrome; recovered.existingChrome = undefined;
-          progress("restart node start");
+          functionalProgress("restart node start");
           node = await startHttpServer(config, recovered);
           expect(node.takeover!.status()).toMatchObject({ state: "blocked", recoveryRequired: true });
           expect((await fetch(nodeBase + "/api/reach/node", { headers: { Authorization: "Bearer " + agentToken } })).status).toBe(423);
-          progress("fresh owner authentication");
+          functionalProgress("fresh owner authentication");
           await ui.reload();
           await ui.locator("#key").fill(ownerKey);
           await ownerAction(ui, "session", () => ui.getByRole("button", { name: "Connect as owner" }).click());
           await ui.waitForFunction(() => !(document.querySelector("#recover") as HTMLElement).hidden && !(document.querySelector("#recover") as HTMLButtonElement).disabled);
-          progress("reconcile original scope");
+          functionalProgress("reconcile original scope");
           const returned = ui.waitForResponse(response => response.url().endsWith("/owner/browser/reconcile"));
           await ui.locator("#recover").click();
           const result = await returned; expect(result.status(), await result.text()).toBe(200);
@@ -233,7 +294,7 @@ suite.sequential("real Chrome browser owner acceptance", () => {
           client = new Client({ name: "owner-chrome-reconnected-fixture", version: "1" });
           await client.connect(new StreamableHTTPClientTransport(new URL(config.endpoint, nodeBase), { requestInit: { headers: { Authorization: "Bearer " + agentToken } } }));
         } else {
-          progress("finish owner control");
+          functionalProgress("finish owner control");
           const returned = ui.waitForResponse(response => response.url().endsWith("/owner/browser/finish"));
           await ui.locator("#finish").click();
           const finish = await returned; expect(finish.status(), await finish.text()).toBe(200);
@@ -241,16 +302,16 @@ suite.sequential("real Chrome browser owner acceptance", () => {
         expect(node.takeover!.status().state).toBe("agent_control");
         expect(await ui.locator("#frame").getAttribute("src")).toBeNull();
         expect((await chrome.getTab(tabId)).url).toBe(site + "/account");
-        progress("resume original task");
+        functionalProgress("resume original task");
         const resumed = await client.callTool({ name: "control_run", arguments: { jobId } });
         expect(resumed.isError, JSON.stringify(resumed.content)).not.toBe(true);
         // Reconciliation may be repeated; the saved effect must never be replayed.
-        progress("verify repeated task call");
+        functionalProgress("verify repeated task call");
         const repeated = await client.callTool({ name: "control_run", arguments: { jobId } });
         expect(repeated.structuredContent).toMatchObject({ jobId, status: "verified" });
         expect(savePosts).toBe(1); expect(loginPosts).toBe(1);
         expect(await chrome.listTabs()).toHaveLength(1);
-        progress("verify privacy and receipts");
+        functionalProgress("verify privacy and receipts");
         const durable = await textFiles(state);
         expect(logs.some(line => line.includes("mcp_request"))).toBe(true);
         for (const secret of [fixturePassword, ownerKey, "fixture-owner=yes"]) {
@@ -258,33 +319,15 @@ suite.sequential("real Chrome browser owner acceptance", () => {
           expect(JSON.stringify([begin, linked, resumed, repeated])).not.toContain(secret);
         }
         expect(await ui.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+        functionalProgress("functional assertions completed");
       } catch (error) {
         failed = true;
         const stoppedAt = stage;
         progress("failed at " + stoppedAt);
         throw new Error("Owner Chrome fixture failed at " + stoppedAt, { cause: error });
       } finally {
-        const cleanupFailures: string[] = [];
-        try {
-          for (const [name, operation] of [
-            ["owner browser", () => ownerBrowser?.close()], ["MCP client", () => client?.close()],
-            ["Reach node", () => node?.close()], ["managed Chrome", () => chrome?.stop(true)],
-            ["fixture server", () => fixture ? close(fixture) : undefined],
-          ] as const) {
-            progress("cleanup " + name);
-            try { await operation(); } catch { cleanupFailures.push(name); }
-          }
-          // Preserve the owned directory when resource shutdown is unverified.
-          if (!cleanupFailures.length) {
-            progress("cleanup fixture directory");
-            try { await rm(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 }); }
-            catch { cleanupFailures.push("fixture directory"); }
-          }
-        } finally { for (const logger of loggers) logger.mockRestore(); }
-        if (cleanupFailures.length) {
-          process.stderr.write(JSON.stringify({ fixture: "owner-chrome", viewport: viewport.label, cleanupFailures }) + "\n");
-          if (!failed) throw Error("Owner Chrome fixture cleanup failed: " + cleanupFailures.join(", "));
-        }
+        bodySettled = true;
+        settleBody();
       }
-    }, 60000);
+    });
 });
