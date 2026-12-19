@@ -1,5 +1,7 @@
 # KORA Reach Node
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-krako-labs-kora-reach-44a57164/badge.svg)](https://www.tensorblock.co/mcp/servers/github-krako-labs-kora-reach-44a57164)
+
 This package is the optional ChatGPT-first computer/MCP execution node
 for the independent KORA Reach project. It is a separately copied and
 modified subset of the user's existing Krako Reach runtime, not an imported
